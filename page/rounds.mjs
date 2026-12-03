@@ -344,7 +344,13 @@ export function roundPanel(
         if (toTeam) {
           await request(
             "teamRequest",
-            { text: original, token, chatToken: token, replace: true },
+            {
+              text: original,
+              token,
+              chatToken: token,
+              replace: true,
+              dispatchMode: master.teamDispatchMode || "triage",
+            },
             (p) => request("say", { text: p.text, token: p.chatToken, ...(to.length ? { to } : {}) }),
           );
           d.close();
@@ -599,10 +605,16 @@ export function roundPanel(
   if (!closed) {
     const newRequest = () =>
       canAnalyze && !teamActive
-        ? teamRequestForm(shell, request, async () => {
-            await update();
-            await navigate("plan", { target: "team" });
-          })
+        ? teamRequestForm(
+            shell,
+            request,
+            async () => {
+              await update();
+              await navigate("plan", { target: "team" });
+            },
+            master.adviserRoles || [],
+            master.teamDispatchMode || "triage",
+          )
         : chat(true);
     toolbar.append(btn("新诉求", newRequest, "primary"));
   }
@@ -868,6 +880,7 @@ export function roundPanel(
           action("交团队分析", "teamRequest", {
             intakeId: i.id,
             token: requestToken(),
+            dispatchMode: master.teamDispatchMode || "triage",
           }),
         );
       }

@@ -247,6 +247,91 @@ function makeSandbox() {
     },
     async result(_project, id) {
       const job = threads.get(id);
+      if (job.kind === "triage") {
+        const line = job.prompt.split("\n").findLast((s) => s.startsWith("{"));
+        const { packet } = JSON.parse(line);
+        if (/总结|文档|实践方案/.test(packet.request)) {
+          return {
+            threadId: id,
+            harnessId: "codex",
+            status: "completed",
+            result: {
+              availability: "available",
+              text: JSON.stringify({
+                signals: ["docs_or_summary"],
+                summary: "纯实践方案总结，无需拉起研发、DBA、测试或运维岗位。",
+                selectedRoles: [],
+                skipped: {
+                  product_agent: "纯内部实践总结",
+                  architect_agent: "无架构变更",
+                  developer_agent: "无代码实现",
+                  security_agent: "无安全面改动",
+                },
+                directResult: {
+                  goal: {
+                    title: "总结 ANS 实践方案",
+                    outcome: "沉淀可复用的三件套落地手册",
+                    scope: "近期迭代实践复盘",
+                    constraints: "仅沉淀文档，不改业务代码",
+                    success: "输出结构化实践文档并完成团队审阅",
+                  },
+                  options: [
+                    {
+                      id: "A",
+                      title: "一页速查卡",
+                      outcome: "快速对齐核心工作流",
+                      scope: "关键命令与角色职责表",
+                      tradeoff: "不含案例细节",
+                      verify: "新人 5 分钟可读懂",
+                      roles: ["director"],
+                    },
+                    {
+                      id: "B",
+                      title: "完整实践手册",
+                      outcome: "覆盖三层架构与踩坑复盘",
+                      scope: "架构图、流程 SOP、典型案例",
+                      tradeoff: "整理耗时适中",
+                      verify: "覆盖选案/构建/回归/验收全链路",
+                      roles: ["director"],
+                    },
+                    {
+                      id: "C",
+                      title: "可执行模板包",
+                      outcome: "文档加可复用的项目模板",
+                      scope: "手册 + Role 模板 + 校验清单",
+                      tradeoff: "维护面稍广",
+                      verify: "可直接用于下个新项目冷启动",
+                      roles: ["director"],
+                    },
+                  ],
+                  recommended: "B",
+                  reason: "结构完整且维护成本可控",
+                  revisionNote: "主管分诊直出三方案",
+                },
+              }),
+            },
+          };
+        }
+        // High-risk request: deliberately omit architect_agent to verify policy.json guardrail enforcement!
+        return {
+          threadId: id,
+          harnessId: "codex",
+          status: "completed",
+          result: {
+            availability: "available",
+            text: JSON.stringify({
+              signals: ["api_contract"],
+              summary: "涉及接口契约变化，按需唤醒必要岗位。",
+              selectedRoles: ["product_agent"],
+              skipped: {
+                developer_agent: "先收敛接口边界后再进入实现",
+                security_agent: "不涉及鉴权边界变更",
+              },
+              directResult: null,
+            }),
+          },
+        };
+      }
       if (job.kind === "adviser") {
         return {
           threadId: id,
@@ -682,6 +767,108 @@ test("Group-chat main conversation, dynamic roles with --role binding, auto-rebi
     });
     const unbound = await s.rpc("read", { number: 1 });
     assert.equal(unbound.round.mainKind, "thread");
+  } finally {
+    s.cleanup();
+  }
+});
+
+test("Director triage: docs summary skips all 6 specialists with direct synthesis; policy guardrails enforce required roles; teamAddRole wakes one role without rerunning done roles", async () => {
+  const s = makeSandbox();
+  try {
+    await s.rpc("roundAction", { expectedRoot: s.root, number: 1, op: "open" });
+
+    // Case 1: Pure summary request -> 0 specialist threads, direct 3 options in 1 triage call!
+    await s.rpc("roundAction", {
+      expectedRoot: s.root,
+      number: 1,
+      op: "teamRequest",
+      text: "总结最近我们 ans 的实践方案",
+      token: "triage-docs-1",
+      dispatchMode: "triage",
+    });
+    for (let i = 0; i < 10; i++) {
+      const b = await s.rpc("read", { number: 1 });
+      if (b.round?.team?.phase === "choice") break;
+      await s.rpc("roundTick", { expectedRoot: s.root, number: 1 });
+    }
+    const docsBoard = await s.rpc("read", { number: 1 });
+    assert.equal(docsBoard.round.team.phase, "choice");
+    assert.equal(docsBoard.round.team.members.length, 0, "no unnecessary specialists spawned");
+    assert.equal(docsBoard.round.team.skipped.length, 4, "all 4 enabled roles skipped with reasons");
+    assert.equal(s.startedJobs.filter((j) => j.kind === "adviser").length, 0);
+    assert.equal(s.startedJobs.filter((j) => j.kind === "triage").length, 1);
+    assert.equal(docsBoard.round.team.result.options.length, 3);
+
+    // Case 2: API contract request -> triage picks product_agent, policy.json guardrail auto-enforces architect_agent!
+    await s.rpc("roundAction", {
+      expectedRoot: s.root,
+      number: 1,
+      op: "teamRequest",
+      text: "调整对外开放 API 契约版本",
+      token: "triage-api-1",
+      replace: true,
+      dispatchMode: "triage",
+    });
+    for (let i = 0; i < 20; i++) {
+      const b = await s.rpc("read", { number: 1 });
+      if (b.round?.team?.phase === "choice") break;
+      await s.rpc("roundTick", { expectedRoot: s.root, number: 1 });
+    }
+    const apiBoard = await s.rpc("read", { number: 1 });
+    assert.equal(apiBoard.round.team.phase, "choice");
+    const activeRoles = apiBoard.round.team.members.map((m) => m.role).sort();
+    assert.deepEqual(
+      activeRoles,
+      ["architect_agent", "product_agent"],
+      "only product + guardrail-enforced architect woken; developer and security stayed silent",
+    );
+    assert.deepEqual(apiBoard.round.team.triage.enforcedRoles, ["architect_agent"]);
+    assert.ok(apiBoard.round.team.skipped.some((x) => x.role === "developer_agent"));
+
+    // Case 3: Human clicks "+ 补充唤醒" for developer_agent -> only 1 new adviser job spawned, prior 2 reused!
+    const adviserCountBefore = s.startedJobs.filter((j) => j.kind === "adviser").length;
+    await s.rpc("roundAction", {
+      expectedRoot: s.root,
+      number: 1,
+      op: "teamAddRole",
+      role: "developer_agent",
+    });
+    for (let i = 0; i < 15; i++) {
+      const b = await s.rpc("read", { number: 1 });
+      if (b.round?.team?.phase === "choice") break;
+      await s.rpc("roundTick", { expectedRoot: s.root, number: 1 });
+    }
+    const afterAdd = await s.rpc("read", { number: 1 });
+    assert.equal(afterAdd.round.team.phase, "choice");
+    assert.equal(
+      s.startedJobs.filter((j) => j.kind === "adviser").length,
+      adviserCountBefore + 1,
+      "only the newly added developer_agent ran; prior completed roles were reused",
+    );
+    assert.ok(!afterAdd.round.team.skipped.some((x) => x.role === "developer_agent"));
+
+    // Case 4: Manual mode with 1 role skips triage completely!
+    const triageBefore = s.startedJobs.filter((j) => j.kind === "triage").length;
+    await s.rpc("roundAction", {
+      expectedRoot: s.root,
+      number: 1,
+      op: "teamRequest",
+      text: "只请安全岗位核查权限模型",
+      token: "manual-sec-1",
+      replace: true,
+      dispatchMode: "manual",
+      roles: ["security_agent"],
+    });
+    for (let i = 0; i < 15; i++) {
+      const b = await s.rpc("read", { number: 1 });
+      if (b.round?.team?.phase === "choice") break;
+      await s.rpc("roundTick", { expectedRoot: s.root, number: 1 });
+    }
+    const manualBoard = await s.rpc("read", { number: 1 });
+    assert.equal(manualBoard.round.team.phase, "choice");
+    assert.equal(s.startedJobs.filter((j) => j.kind === "triage").length, triageBefore);
+    assert.deepEqual(manualBoard.round.team.members.map((m) => m.role), ["security_agent"]);
+    assert.equal(manualBoard.round.team.skipped.length, 3);
   } finally {
     s.cleanup();
   }

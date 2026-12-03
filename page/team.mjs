@@ -34,11 +34,48 @@ function form(shell, title, label, build, send, update) {
   };
 }
 
-export function teamRequestForm(shell, request, update) {
+export function teamRequestForm(shell, request, update, roles = [], defaultMode = "triage") {
   form(shell, "向团队提出诉求", "提交诉求并交团队分析", (f) => {
     const input = el("textarea", { rows: 4, maxlength: 5000, required: true });
-    f.append(el("label", {}, "你希望解决什么问题？", input));
-    return () => ({ text: input.value.trim() });
+    const modeSelect = el(
+      "select",
+      { "aria-label": "岗位唤醒策略" },
+      el("option", { value: "triage", selected: defaultMode !== "all" }, "主管按需唤醒（推荐：只叫必要岗位，总结/文档类直出方案）"),
+      el("option", { value: "manual" }, "手动指定参与岗位"),
+      el("option", { value: "all", selected: defaultMode === "all" }, "全员参与（唤醒全部已启用岗位）"),
+    );
+    const roleChecks = (roles || []).map((role) => {
+      const cb = el("input", {
+        type: "checkbox",
+        checked: ["product_agent", "architect_agent"].includes(role.id),
+      });
+      return { id: role.id, name: role.name, cb };
+    });
+    const manualBox = el(
+      "div",
+      { class: "round-box", hidden: true },
+      el("small", { class: "muted" }, "勾选本次需要唤醒的岗位（全部不选则由主管直接给出三方案）："),
+      el(
+        "div",
+        { class: "harness-check-grid" },
+        roleChecks.map((x) => el("label", { class: "pick" }, x.cb, el("span", {}, x.name))),
+      ),
+    );
+    modeSelect.onchange = () => {
+      manualBox.hidden = modeSelect.value !== "manual";
+    };
+    f.append(
+      el("label", {}, "你希望解决什么问题？", input),
+      el("label", { class: "project-field" }, "岗位唤醒方式", modeSelect),
+      roleChecks.length > 0 && manualBox,
+    );
+    return () => ({
+      text: input.value.trim(),
+      dispatchMode: modeSelect.value,
+      ...(modeSelect.value === "manual"
+        ? { roles: roleChecks.filter((x) => x.cb.checked).map((x) => x.id) }
+        : {}),
+    });
   }, (p) => request("teamRequest", p), update);
 }
 
@@ -46,22 +83,91 @@ export function teamPanel(shell, model, request, update, focus) {
   const r = model.round, t = r.team;
   if (!t) return null;
   const closed = ["closed", "rolled"].includes(r.phase);
-  const running = ["analysis", "synthesis"].includes(t.phase);
+  const running = ["triage", "analysis", "synthesis"].includes(t.phase);
   const choice = t.phase === "choice" && !t.pending && t.result;
   const adopted = t.phase === "adopted";
-  const jobs = [...t.members, ...(t.director ? [{ ...t.director, name: "导演汇总" }] : [])];
+  const jobs = [
+    ...(t.triageJob ? [{ ...t.triageJob, name: "主管分诊" }] : []),
+    ...t.members,
+    ...(t.director ? [{ ...t.director, name: t.members.length ? "导演汇总" : "主管直出方案" }] : []),
+  ];
   const title = adopted ? "已选定交付方案"
     : closed ? "本轮团队方案"
     : t.pending ? "团队已收到新的补充"
     : choice ? "请选择交付方案"
     : jobs.some(canRetry) ? "团队分析需要处理"
+    : t.phase === "triage" ? "主管正在分诊，按需唤醒必要岗位"
     : t.phase === "synthesis" ? "导演正在汇总三个方案" : "团队正在分析诉求";
   const box = el("section", { class: "round-box team-decision", tabindex: "-1", "aria-label": "团队交付方案" },
-    el("div", { class: "round-heading" }, el("h3", {}, title), el("small", {}, "第 " + t.revision + " 版")),
+    el("div", { class: "round-heading" }, el("h3", {}, title), el("small", {}, "第 " + t.revision + " 版"),
+      t.mode === "triage" && el("span", { class: "pill" }, "按需唤醒"),
+      t.mode === "manual" && el("span", { class: "pill" }, "手动选岗")),
     el("p", {}, t.request));
   if (t.feedback) box.append(el("p", {}, "本次补充 · " + t.feedback));
+  if (t.triage || t.skipped?.length) {
+    const triageBox = el("div", { class: "triage-summary" });
+    if (t.triage?.summary)
+      triageBox.append(el("p", {}, el("strong", {}, "主管分诊 · "), t.triage.summary));
+    if (t.triage?.signals?.length || t.triage?.enforcedRoles?.length) {
+      triageBox.append(
+        el(
+          "div",
+          { class: "chips" },
+          ...(t.triage.signals || []).map((s) => el("span", { class: "pill" }, s)),
+          ...(t.triage.enforcedRoles || []).map((id) =>
+            el("span", { class: "pill" }, "护栏补唤: " + (t.availableRoles?.find((x) => x.role === id)?.name || id)),
+          ),
+        ),
+      );
+    }
+    if (t.skipped?.length) {
+      const skipErr = el("div", {});
+      const skipDetails = el(
+        "details",
+        { class: "skipped-roles" },
+        el(
+          "summary",
+          {},
+          "已静默跳过 " + t.skipped.length + " 个岗位（0 Token，可随时单点补充唤醒）",
+        ),
+        ...t.skipped.map((s) => {
+          const addBtn =
+            !closed && !adopted && !t.pending && t.phase !== "triage"
+              ? btn("+ 补充唤醒", async () => {
+                  addBtn.disabled = true;
+                  skipErr.replaceChildren();
+                  try {
+                    await request("teamAddRole", { role: s.role });
+                    await update();
+                  } catch (err) {
+                    skipErr.replaceChildren(errorLine(err));
+                    addBtn.disabled = false;
+                  }
+                }, "textbtn")
+              : null;
+          return el(
+            "div",
+            { class: "skipped-row" },
+            el("span", {}, el("strong", {}, s.name), " · ", s.reason),
+            addBtn,
+          );
+        }),
+        skipErr,
+      );
+      triageBox.append(skipDetails);
+    }
+    box.append(triageBox);
+  }
+  const progressLabel =
+    t.phase === "triage"
+      ? "主管分诊中"
+      : "已唤醒岗位 · " +
+        t.members.filter((m) => m.status === "done").length +
+        "/" +
+        t.members.length +
+        (t.skipped?.length ? "（跳过 " + t.skipped.length + " 个）" : "");
   const progress = el("details", { open: !choice && !adopted },
-    el("summary", {}, "岗位意见 · " + t.members.filter((m) => m.status === "done").length + "/" + t.members.length));
+    el("summary", {}, progressLabel));
   for (const job of jobs) {
     const row = jobRow(job, !closed && running, job.name);
     if (job.report) row.append(el("p", {}, job.report.finding), el("p", {}, job.report.advice), el("small", {}, "验证 · " + job.report.check));
@@ -94,7 +200,7 @@ export function teamPanel(shell, model, request, update, focus) {
       box.append(btn("补充本次诉求", () => form(shell, "补充本次诉求", "交团队分析", (f) => {
         const field = el("textarea", { rows: 4, maxlength: 5000, required: true });
         f.append(el("label", {}, "团队还应考虑什么？", field));
-        return () => ({ text: field.value.trim(), goalKey: t.goalKey, replace: true });
+        return () => ({ text: field.value.trim(), goalKey: t.goalKey, replace: true, dispatchMode: t.mode || "triage" });
       }, (p) => request("teamRequest", p), update)));
     return box;
   }
@@ -116,7 +222,7 @@ export function teamPanel(shell, model, request, update, focus) {
     const field = el("textarea", { rows: 4, required: true, maxlength: 5000 });
     f.append(el("label", {}, option ? "保留什么，调整什么？" : "希望团队按什么方式交付？", field),
       el("small", {}, "团队会根据你的输入更新三个方案，返回这里后再选定。"));
-    return () => ({ text: field.value.trim(), option: option?.id || "", hash: t.hash });
+    return () => ({ text: field.value.trim(), option: option?.id || "", hash: t.hash, dispatchMode: t.mode || "triage" });
   }, (p) => request("teamRevise", p), update);
   const choose = (option) => form(shell, "采用「" + option.title + "」", "确认选择并交团队拆解", (f) => {
     f.append(el("p", {}, option.outcome), el("p", {}, "验收 · " + option.verify));
@@ -132,10 +238,16 @@ export function teamPanel(shell, model, request, update, focus) {
   box.append(el("p", { class: "team-recommend" }, el("strong", {}, "导演推荐 · " + rec.title), "　" + reason));
   const cards = el("div", { class: "team-options" });
   for (const [index, o] of options.entries()) {
+    const roleLabel = (id) =>
+      id === "director"
+        ? "主管直出"
+        : t.members.find((m) => m.role === id)?.name ||
+          t.availableRoles?.find((m) => m.role === id)?.name ||
+          id;
     const card = el("article", { class: "team-option" + (o.id === recommended ? " recommended" : "") },
       el("h4", {}, "方案 " + ["A", "B", "C"][index] + " · " + o.title), el("p", {}, o.outcome),
       el("dl", {}, el("dt", {}, "交付范围"), el("dd", {}, o.scope), el("dt", {}, "取舍"), el("dd", {}, o.tradeoff), el("dt", {}, "如何验收"), el("dd", {}, o.verify)),
-      el("small", {}, "岗位依据 · " + o.roles.map((id) => t.members.find((m) => m.role === id)?.name || id).join("、")));
+      el("small", {}, "岗位依据 · " + o.roles.map(roleLabel).join("、")));
     if (!closed) {
       const pick = btn("采用此方案", () => choose(o), "primary");
       pick.disabled = !!(needsAnswer || heldIntake);
@@ -149,7 +261,7 @@ export function teamPanel(shell, model, request, update, focus) {
     const refresh = btn("根据最新诉求重新分析", async () => {
       refresh.disabled = true;
       try {
-        await request("teamRequest", { reanalyze: true, hash: t.hash, token });
+        await request("teamRequest", { reanalyze: true, hash: t.hash, token, dispatchMode: t.mode || "triage" });
         await update();
       } catch (err) {
         error.replaceChildren(errorLine(err));

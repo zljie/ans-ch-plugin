@@ -144,7 +144,20 @@ export function fixture(harness, faults = {}, number = 1) {
       if (job.polls++ === 0 && faults.delayed)
         return { status: "running", result: { availability: "pending" } };
       let output;
-      if (job.kind === "adviser") {
+      if (job.kind === "triage") {
+        output = {
+          signals: ["business_rule", "api_contract"],
+          summary: "分诊按需唤醒产品与架构",
+          selectedRoles: ["product_agent", "architect_agent"],
+          skipped: {
+            developer_agent: "首轮先定范围与边界",
+            database_agent: "暂不涉及表结构",
+            test_agent: "待方案确定后介入",
+            ops_agent: "无发布变更",
+          },
+          directResult: null,
+        };
+      } else if (job.kind === "adviser") {
         output = {
           finding: job.title + "影响设备审计",
           advice: "保留设备及操作人编号",

@@ -4,7 +4,7 @@ import { analysisCount, usageRows } from "./usage.mjs";
 import { readMeters } from "./meters.mjs";
 import { directDependencies, reviewCoverage } from "./coverage.mjs";
 import { observeReady, firstAttempt, timing, queueSummary } from "./queue.mjs";
-import { advisers, queueTeam, teamPending, advanceTeam, teamView, teamStamp, selectedGoal, contractRule, checkContractReply, waitingFor } from "./team.mjs";
+import { advisers, queueTeam, addTeamRole, readPolicyContext, teamRoleName, teamPending, advanceTeam, teamView, teamStamp, selectedGoal, contractRule, checkContractReply, waitingFor } from "./team.mjs";
 import {
   replySuggestions,
   nextAction,
@@ -214,7 +214,7 @@ const jobRoleId = (j) => {
   if (j?.kind === "pm") return "product_agent";
   if (j?.kind === "architect") return "architect_agent";
   if (j?.kind === "test") return "test_agent";
-  if (j?.kind === "director" || j?.kind === "synthesis") return "director";
+  if (j?.kind === "director" || j?.kind === "synthesis" || j?.kind === "triage") return "director";
   return "";
 };
 async function postGroupNotice(src, r, host, text) {
@@ -566,7 +566,8 @@ function jobRecords(r,v,shared,at) {
     }
   } else if (r.jobs[r.current]?.kind === r.phase) active.add(r.current);
   const teamKeys = new Set();
-  if (r.team && !r.team.pending && ["analysis","synthesis"].includes(r.team.phase)) {
+  if (r.team && !r.team.pending && ["triage","analysis","synthesis"].includes(r.team.phase)) {
+    if (r.team.triageJob) teamKeys.add(r.team.triageJob);
     for (const m of r.team.members) teamKeys.add(m.key);
     if (r.team.director) teamKeys.add(r.team.director);
   }
@@ -606,6 +607,8 @@ function publicRound(src, r, v, child = false, shared = joined(r), at = Date.par
       : null,
     mainError: r.main?.error || "",
     usage: child ? [] : usageRows(r,v.goals), usagePolicy:{reanalysisLimit:r.reanalysisLimit || 0},
+    adviserRoles: child ? [] : advisers(src).map((role) => ({ id: role, name: teamRoleName(role) })),
+    teamDispatchMode: child ? "" : readBindings(src).teamDispatchMode || "triage",
     team:child?null:teamView(r,at), manager:r.manager||"", queue,
     archived: !!r.archived,
     from: r.from,
@@ -1251,18 +1254,32 @@ export function roundService(host, extensionDir) {
     }
     const team = r.team;
     const selectingTeamOption = p.op === "teamPick";
-    if (team && ["analysis", "synthesis", "choice"].includes(team.phase) &&
+    if (team && ["triage", "analysis", "synthesis", "choice"].includes(team.phase) &&
         (["plan", "approveGoals"].includes(p.op) ||
           (p.op === "approveOne" && p.goalKey === team.packet.goalKey))) {
       throw Error("这个 Goal 正在进行团队分析，请在团队方案中确认方向。");
     }
-    if (["teamRequest", "teamRevise", "teamRetry", "teamPick"].includes(p.op)) {
+    if (["teamRequest", "teamRevise", "teamRetry", "teamAddRole", "teamPick"].includes(p.op)) {
       phase(r, "intake", "clarify", "goals", "plan");
+      if (p.op === "teamAddRole") {
+        const roleId = text(p.role, "补充岗位", 80);
+        const roster = advisers(src);
+        addTeamRole(r, roleId, roster, setJob);
+        saveR();
+        await postGroupNotice(
+          src,
+          r,
+          host,
+          "已补充唤醒岗位：" + teamRoleName(roleId) + "，完成后将刷新三方案。",
+        );
+        return { number };
+      }
       if (p.op === "teamRetry") {
         const job = r.jobs[p.key];
         const member = team?.members.find(m => m.key === p.key);
-        if (!team || team.pending || !["analysis", "synthesis"].includes(team.phase) ||
-          !job || (!member && team.director !== p.key) || !["error", "dispatch-error"].includes(job.status))
+        const isTriage = team?.triageJob === p.key;
+        if (!team || team.pending || !["triage", "analysis", "synthesis"].includes(team.phase) ||
+          !job || (!member && !isTriage && team.director !== p.key) || !["error", "dispatch-error"].includes(job.status))
           throw Error("没有可重试的本版运行。");
         job.retryCount = (job.retryCount || 0) + 1;
         if (job.status === "dispatch-error" || job.readFailures) {
@@ -1271,7 +1288,9 @@ export function roundService(host, extensionDir) {
           delete job.error;
         } else {
           const retry = actionJob(r, job.kind, job.title, job.prompt + "\n请纠正上次错误：" + job.error, "", job.thread);
+          retry.role = job.role || (member ? member.role : "director");
           if (member) member.key = retry.key;
+          else if (isTriage) team.triageJob = retry.key;
           else team.director = retry.key;
         }
         saveR();
@@ -1283,13 +1302,21 @@ export function roundService(host, extensionDir) {
         const intakeId = p.intakeId === undefined ? "" : text(p.intakeId, "已有 Intake 编号", 600);
         if (intakeId && (p.op !== "teamRequest" || p.text || p.goalKey || p.chatToken || p.hash || p.option || p.reanalyze || p.replace))
           throw Error("请从已同步的 Intake 直接发起团队分析。");
+        const dispatchMode = ["triage", "manual", "all"].includes(p.dispatchMode)
+          ? p.dispatchMode
+          : "";
+        const selectedRolesParam = Array.isArray(p.roles)
+          ? p.roles.map((x) => String(x || "").trim()).filter(Boolean)
+          : null;
         const requestKey = digest([p.op, p.goalKey || "", p.option || "", p.text || "", p.chatToken || "", p.hash || "", !!p.replace, !!p.reanalyze,
-          ...(intakeId ? [intakeId] : [])]);
+          ...(intakeId ? [intakeId] : []),
+          ...(dispatchMode ? [dispatchMode] : []),
+          ...(selectedRolesParam ? [selectedRolesParam] : [])]);
         if (Object.hasOwn(r.teamReceipts || {}, receipt)) {
           if (r.teamReceipts[receipt] !== requestKey) throw Error("重复编号对应不同的诉求。");
           return { number };
         }
-        const busy = team && ["analysis", "synthesis"].includes(team.phase);
+        const busy = team && ["triage", "analysis", "synthesis"].includes(team.phase);
         const revise = p.op === "teamRevise";
         const refresh = p.op === "teamRequest" && p.reanalyze === true;
         if (refresh && (!team || team.phase !== "choice" || team.pending || p.hash !== teamStamp(team) || p.text || p.goalKey || p.chatToken))
@@ -1368,11 +1395,26 @@ export function roundService(host, extensionDir) {
           const hash = digest([number, goalKey, priorAnalyses, limit, token, requestKey, teamStamp(team)]);
           if (p.usageConfirmation !== hash) return {number,analysisConfirmation:{hash,priorAnalyses,limit,token,chatToken:p.chatToken || ""}};
         }
+        const resolvedMode =
+          dispatchMode ||
+          (revise && team?.mode === "manual" && !selectedRolesParam
+            ? "manual"
+            : readBindings(src).teamDispatchMode || "all");
+        const resolvedRoles =
+          resolvedMode === "manual"
+            ? selectedRolesParam ?? (team?.members?.map((m) => m.role) || [])
+            : roster;
+        const queueOptions = {
+          dispatchMode: resolvedMode,
+          selectedRoles: resolvedRoles,
+          policySignals: readPolicyContext(src, roster).signals,
+        };
         if (busy) {
           team.pending = packet;
           team.pendingRoles = roster;
+          team.pendingOptions = queueOptions;
           team.pendingStamp = stamp(allRecords);
-        } else queueTeam(r, packet, roster, setJob, stamp(allRecords));
+        } else queueTeam(r, packet, roster, setJob, stamp(allRecords), queueOptions);
         (r.teamReceipts ??= {})[receipt] = requestKey;
         saveDecision(transcriptChange);
         return { number };
@@ -2679,6 +2721,18 @@ export function roundService(host, extensionDir) {
     else {
       const prevTeamPhase = r.team?.phase;
       await advanceTeam(src, r, host, { setJob, save: () => save(src, r, journal), launch: j => launch(src, r, j, journal, host) });
+      if (prevTeamPhase === "triage" && r.team?.phase !== "triage") {
+        const activeNames = (r.team.members || []).map((m) => teamRoleName(m.role));
+        const skippedCount = (r.team.skipped || []).length;
+        await postGroupNotice(
+          src,
+          r,
+          host,
+          activeNames.length
+            ? "主管分诊完成：已按需唤醒 " + activeNames.join("、") + "，跳过 " + skippedCount + " 个无关岗位。"
+            : "主管分诊完成：无需拉起子岗位，已直接生成三方案。",
+        );
+      }
       if (prevTeamPhase !== "choice" && r.team?.phase === "choice") {
         await postGroupNotice(
           src,

@@ -310,7 +310,11 @@ export function goalOverview(
           start.disabled = true;
           feedback.textContent = "正在把这份 Goal 草案交给团队…";
           try {
-            await request("teamRequest", { goalKey: g.key, token });
+            await request("teamRequest", {
+              goalKey: g.key,
+              token,
+              dispatchMode: r.teamDispatchMode || "triage",
+            });
             await update();
           } catch (err) {
             feedback.replaceChildren(errorLine(err));

@@ -254,6 +254,7 @@ export function describeAnsSource(dataDir) {
 export function defaultBindings() {
   return {
     schema: "ans-runtime-binding/v1",
+    teamDispatchMode: "",
     roleBindings: {},
     director: { hostRole: "" },
     groupChat: {
@@ -330,6 +331,9 @@ export function readBindings(src) {
   }
   return {
     schema: "ans-runtime-binding/v1",
+    teamDispatchMode: ["triage", "all"].includes(parsed.teamDispatchMode)
+      ? parsed.teamDispatchMode
+      : "",
     roleBindings,
     director,
     groupChat: {
@@ -350,6 +354,7 @@ export function saveBindings(src, input, journal) {
   const current = readBindings(src);
   const next = {
     schema: "ans-runtime-binding/v1",
+    teamDispatchMode: current.teamDispatchMode || "",
     roleBindings: { ...current.roleBindings },
     director: { ...current.director },
     groupChat: {
@@ -357,6 +362,12 @@ export function saveBindings(src, input, journal) {
       seatMap: { ...current.groupChat.seatMap },
     },
   };
+  if (input.teamDispatchMode !== undefined) {
+    const mode = String(input.teamDispatchMode || "").trim();
+    if (mode && !["triage", "all"].includes(mode))
+      throw Error("无效的团队唤醒模式：" + mode);
+    next.teamDispatchMode = mode;
+  }
   if (input.roleBindings && typeof input.roleBindings === "object") {
     for (const [roleId, entry] of Object.entries(input.roleBindings)) {
       if (!/^[a-z][a-z0-9_-]{0,63}$/i.test(roleId))

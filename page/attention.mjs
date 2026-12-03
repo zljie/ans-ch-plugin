@@ -21,8 +21,8 @@ export function attentionBar(round, navigate, openCard) {
   const lanes = (round.lanes || []).filter((lane) => !closed(lane) && !finished(round, lane.id));
   const laneIds = new Set(lanes.map((l) => l.id));
   const team = round.team;
-  const liveTeam = new Set(team && !team.pending && ["analysis", "synthesis"].includes(team.phase)
-    ? [...(team.members || []).map((m) => m.key), team.director?.key].filter(Boolean) : []);
+  const liveTeam = new Set(team && !team.pending && ["triage", "analysis", "synthesis"].includes(team.phase)
+    ? [team.triageJob?.key, ...(team.members || []).map((m) => m.key), team.director?.key].filter(Boolean) : []);
   const activeJobs = new Map();
   for (const scope of [round, ...lanes]) {
     const rows = scope.jobs || [];

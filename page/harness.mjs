@@ -391,6 +391,20 @@ export async function openHarnessStudio(
     );
 
     const gc = data.bindings?.groupChat || {};
+    const dispatchModeSelect = el(
+      "select",
+      { "aria-label": "默认团队唤醒策略", disabled: !data.projectWriteable },
+      el(
+        "option",
+        { value: "triage", selected: (data.bindings?.teamDispatchMode || "triage") === "triage" },
+        "主管按需唤醒（推荐：只叫必要岗位，总结/文档类直出方案）",
+      ),
+      el(
+        "option",
+        { value: "all", selected: data.bindings?.teamDispatchMode === "all" },
+        "全员参与（每次唤醒全部已启用岗位）",
+      ),
+    );
     const roomSelect = el(
       "select",
       { "aria-label": "默认迭代群聊", disabled: !data.projectWriteable },
@@ -426,6 +440,7 @@ export async function openHarnessStudio(
         try {
           await invoke("harnessSaveBindings", {
             expectedRoot: data.projectRoot || expectedRoot,
+            teamDispatchMode: dispatchModeSelect.value,
             groupChat: {
               defaultRoomId: roomSelect.value,
               autoNotice: autoNotice.checked,
@@ -461,6 +476,7 @@ export async function openHarnessStudio(
         el("span", { class: "pill" }, "CodexHost Role：" + (data.hostRoles?.length || 0) + " 个"),
       ),
       groupInfo.cliNotice && el("p", { class: "muted" }, groupInfo.cliNotice),
+      el("label", { class: "project-field" }, "团队默认唤醒策略", dispatchModeSelect),
       el("label", { class: "project-field" }, "新迭代默认绑定的群聊", roomSelect),
       el("label", { class: "pick" }, autoNotice, "阶段里程碑自动发静默系统战报（group post --notice，0 Token）"),
       el("label", { class: "pick" }, autoRebind, "岗位派工后自动无损换绑群席位（group member rebind）"),

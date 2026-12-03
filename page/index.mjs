@@ -903,7 +903,7 @@ export function mount(root, api) {
     )
       return;
     const team = model?.round?.team;
-    if (["analysis", "synthesis"].includes(team?.phase) || team?.pending) {
+    if (["triage", "analysis", "synthesis"].includes(team?.phase) || team?.pending) {
       void refresh();
       return;
     }

@@ -342,13 +342,25 @@ export function nextAction(r, proposals) {
   const team = r.team;
   if (team?.pending)
     return { code: "teamRevision", label: "查看团队分析", message: "已收到补充。更新后的三个方案将在本轮面板显示。" };
-  if (["analysis", "synthesis"].includes(team?.phase)) {
-    const keys = team.phase === "analysis" ? team.members.map((m) => m.key) : [team.director];
+  if (["triage", "analysis", "synthesis"].includes(team?.phase)) {
+    const keys =
+      team.phase === "triage"
+        ? [team.triageJob]
+        : team.phase === "analysis"
+          ? team.members.map((m) => m.key)
+          : [team.director];
     if (keys.some((key) => ["error", "dispatch-error"].includes(r.jobs[key]?.status)))
       return { code: "teamRetry", label: "重试此岗位", message: "团队有一项分析需要处理，请查看该岗位的错误并重试。" };
-    return { code: "teamWorking", label: "查看团队分析", message: team.phase === "synthesis"
-      ? "岗位意见已到齐，导演正在整理三个交付方案。"
-      : "团队正在逐项分析诉求。你可以查看岗位进度，也可以继续补充。" };
+    return {
+      code: "teamWorking",
+      label: "查看团队分析",
+      message:
+        team.phase === "triage"
+          ? "主管正在分诊，按实际情况只唤醒必要岗位。"
+          : team.phase === "synthesis"
+            ? "岗位意见已到齐，导演正在整理三个交付方案。"
+            : "已唤醒的岗位正在分析诉求。你可以查看进度、补充唤醒其他岗位，或继续补充。",
+    };
   }
   if (team?.phase === "choice") {
     const draft = goalDrafts(r).find((g) => g.key === team.packet?.goalKey);

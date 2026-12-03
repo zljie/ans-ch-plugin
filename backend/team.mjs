@@ -29,6 +29,7 @@ export function checkContractReply(obj) {
 }
 
 export function teamRoleName(role) {
+  if (role === "director") return "主管/导演";
   return teamRoles[role] || role;
 }
 export function advisers(src) {
@@ -39,6 +40,149 @@ export function advisers(src) {
   const known = Object.keys(teamRoles).filter(role => config[role]?.enabled === true);
   const extra = Object.keys(config).filter(role => !Object.hasOwn(teamRoles, role) && config[role]?.enabled === true);
   return [...known, ...extra];
+}
+
+const DEFAULT_SIGNAL_GUARDRAILS = {
+  database_schema: ["database_agent"],
+  production: ["ops_agent"],
+  destructive: ["ops_agent", "architect_agent"],
+  sensitive_permission: ["architect_agent", "ops_agent"],
+  api_contract: ["architect_agent"],
+  cross_module: ["architect_agent"],
+  runtime_change: ["architect_agent", "ops_agent"],
+  ui_flow: ["product_agent"],
+  business_rule: ["product_agent"],
+  bugfix: ["developer_agent", "test_agent"],
+  docs_or_summary: [],
+  copy_only: [],
+};
+
+// High-risk signals that must never be dropped when declared by triage.
+const MANDATORY_SIGNALS = new Set([
+  "database_schema",
+  "production",
+  "destructive",
+  "sensitive_permission",
+  "api_contract",
+  "cross_module",
+  "runtime_change",
+]);
+
+export function readPolicyContext(src, availableRoles) {
+  const signals = new Set(["docs_or_summary", ...Object.keys(DEFAULT_SIGNAL_GUARDRAILS)]);
+  const mandatoryBySignal = {};
+  for (const sig of MANDATORY_SIGNALS) {
+    mandatoryBySignal[sig] = new Set(
+      (DEFAULT_SIGNAL_GUARDRAILS[sig] || []).filter((r) => availableRoles.includes(r)),
+    );
+  }
+  const policyRaw = src?.read?.("schema/collaboration/policy.json");
+  const regRaw = src?.read?.("schema/collaboration/registry.json");
+  if (policyRaw) {
+    try {
+      const policy = JSON.parse(policyRaw);
+      const regRoles = regRaw ? JSON.parse(regRaw).roles || {} : {};
+      for (const sig of policy.signals || []) signals.add(sig);
+      for (const step of policy.steps || []) {
+        if (!step.capability || !Array.isArray(step.signals)) continue;
+        const matched = availableRoles.filter((role) =>
+          (regRoles[role]?.capabilities || []).includes(step.capability),
+        );
+        for (const sig of step.signals) {
+          if (!MANDATORY_SIGNALS.has(sig)) continue;
+          mandatoryBySignal[sig] ??= new Set();
+          for (const role of matched) mandatoryBySignal[sig].add(role);
+        }
+      }
+    } catch {
+      /* Fallback to built-in guardrails when policy.json cannot be parsed. */
+    }
+  }
+  return {
+    signals: [...signals],
+    mandatoryBySignal: Object.fromEntries(
+      Object.entries(mandatoryBySignal).map(([k, set]) => [k, [...set]]),
+    ),
+  };
+}
+
+export function triagePrompt(packet, availableRoles, policySignals) {
+  const rosterDesc = availableRoles.map((role) => ({
+    role,
+    name: teamRoleName(role),
+    focus: briefs[role] || "按项目内角色契约分析专业影响与验证条件",
+  }));
+  return (
+    rules +
+    (packet.approvedContract ? "\n" + contractRule : "") +
+    "\n你是迭代主管/导演。先做轻量分诊，**按实际情况只唤醒真正有必要的专业岗位，禁止事无巨细拉全员陪跑**。" +
+    "请仔细判断诉求性质：" +
+    "1) 如果是文档整理、经验总结、方案复盘、纯调研梳理、轻量文案调整，不需要拉 DBA/运维/测试/开发陪跑，可以直接令 selectedRoles=[] 并在 directResult 中直接给出三个实质不同的方案，或仅唤醒 1 个最相关岗位；" +
+    "2) 只有确实涉及接口/跨模块边界时才唤醒架构，涉及表结构/数据迁移时必须唤醒 DBA，涉及行为变更/缺陷回归时唤醒开发与测试，涉及发布/监控/高危生产操作时必须唤醒运维；" +
+    "3) 对每个未唤醒的岗位，在 skipped 中用一行简短说明跳过理由。" +
+    "返回严格 JSON：" +
+    '{"signals":["docs_or_summary"],"summary":"一句话分诊结论","selectedRoles":["product_agent"],"skipped":{"database_agent":"无表结构变更"},' +
+    '"directResult":null}。' +
+    '仅当 selectedRoles 为空数组 [] 时，可在 directResult 中直接给出完整三方案（格式同导演汇总：{"goal":{"title":"...","outcome":"...","scope":"...","constraints":"...","success":"..."},"options":[{"id":"A","title":"...","outcome":"...","scope":"...","tradeoff":"...","verify":"...","roles":["director"]}],"recommended":"A","reason":"...","revisionNote":"..."}，options 恰好三项）。\n' +
+    JSON.stringify({ packet, availableRoles: rosterDesc, signals: policySignals })
+  );
+}
+
+export function parseTriage(raw, availableRoles, src, packet) {
+  const obj = checkContractReply(parseReply(raw));
+  const summary = text(obj.summary || "主管已完成按需分诊", "分诊结论", 600);
+  const rawSignals = Array.isArray(obj.signals)
+    ? obj.signals.map((s) => String(s || "").trim()).filter(Boolean)
+    : [];
+  const signals = [...new Set(rawSignals)].slice(0, 16);
+  const selected = new Set(
+    (Array.isArray(obj.selectedRoles) ? obj.selectedRoles : []).filter((role) =>
+      availableRoles.includes(role),
+    ),
+  );
+  const policy = readPolicyContext(src, availableRoles);
+  const enforcedRoles = [];
+  for (const sig of signals) {
+    for (const reqRole of policy.mandatoryBySignal[sig] || []) {
+      if (!selected.has(reqRole)) {
+        selected.add(reqRole);
+        enforcedRoles.push(reqRole);
+      }
+    }
+  }
+  const selectedRoles = availableRoles.filter((r) => selected.has(r));
+  const rawSkipped =
+    obj.skipped && typeof obj.skipped === "object" ? obj.skipped : {};
+  const skipped = availableRoles
+    .filter((role) => !selected.has(role))
+    .map((role) => ({
+      role,
+      name: teamRoleName(role),
+      reason:
+        typeof rawSkipped[role] === "string" && rawSkipped[role].trim()
+          ? rawSkipped[role].trim().slice(0, 240)
+          : "主管判定本轮无需介入",
+    }));
+  let directResult = null;
+  if (!selectedRoles.length && obj.directResult && typeof obj.directResult === "object") {
+    try {
+      directResult = choices(
+        JSON.stringify(obj.directResult),
+        ["director", ...availableRoles],
+        packet,
+      );
+    } catch {
+      directResult = null;
+    }
+  }
+  return {
+    signals,
+    summary,
+    selectedRoles,
+    enforcedRoles: [...new Set(enforcedRoles)],
+    skipped,
+    directResult,
+  };
 }
 
 export function brief(role, packet) {
@@ -143,8 +287,14 @@ export function teamView(r,at = Date.now()) {
     role, name: teamRoleName(role), ...jobView(r.jobs[key],at), report: r.jobs[key].report || null,
   }));
   const d = r.jobs[t.director];
+  const tr = t.triageJob ? r.jobs[t.triageJob] : null;
   return {
-    id: t.id, revision: t.revision, phase: t.pending ? "analysis" : t.phase, pending: !!t.pending,
+    id: t.id, revision: t.revision, phase: t.pending ? (t.pendingOptions?.dispatchMode === "triage" ? "triage" : "analysis") : t.phase, pending: !!t.pending,
+    mode: t.mode || "all",
+    availableRoles: (t.availableRoles || t.members.map(m => m.role)).map(role => ({ role, name: teamRoleName(role) })),
+    triageJob: tr ? jobView(tr, at) : null,
+    triage: t.triage || null,
+    skipped: (t.skipped || []).map(s => ({ ...s, name: s.name || teamRoleName(s.role) })),
     goalKey: t.packet.goalKey || "", contractRef: t.packet.approvedContract?.ref || "", request: t.packet.request, feedback: (t.pending || t.packet).feedback || "",
     owner: r.manager || t.packet.owner || "", members: rows, director: d ? jobView(d,at) : null,
     result: t.pending ? null : t.result || null, hash: teamStamp(t), selected: t.selected || null,
@@ -155,21 +305,29 @@ export function teamPending(r) {
   const t = r?.team;
   if (!t || ["closed", "rolled"].includes(r.phase)) return false;
   if (t.pending) return true;
-  const keys = t.phase === "analysis" ? t.members.map(m => m.key) : t.phase === "synthesis" ? [t.director] : [];
+  const keys =
+    t.phase === "triage"
+      ? [t.triageJob]
+      : t.phase === "analysis"
+        ? t.members.map((m) => m.key)
+        : t.phase === "synthesis"
+          ? [t.director]
+          : [];
   return keys.some(key => ["queued", "running"].includes(r.jobs[key]?.status));
 }
 
-export function queueTeam(r, packet, roles, setJob, contextStamp) {
-  if (!roles.length) throw Error("当前项目没有启用分析岗位。");
+export function queueTeam(r, packet, availableRoles, setJob, contextStamp, options = {}) {
+  if (!availableRoles.length) throw Error("当前项目没有启用分析岗位。");
   const prior = r.team;
   if (prior) {
     delete prior.pending;
     delete prior.pendingStamp;
     delete prior.pendingRoles;
+    delete prior.pendingOptions;
     if (prior.phase !== "adopted") {
       prior.phase = "superseded";
       // A superseded Host thread may still finish. Its output can no longer publish a choice.
-      for (const key of [...prior.members.map(m => m.key), prior.director]) {
+      for (const key of [prior.triageJob, ...prior.members.map(m => m.key), prior.director].filter(Boolean)) {
         const j = r.jobs[key];
         if (j && ["running", "queued"].includes(j.status)) {
           observeReady(j,["superseded"]);
@@ -180,19 +338,227 @@ export function queueTeam(r, packet, roles, setJob, contextStamp) {
     (r.teamHistory ??= []).push(prior);
   }
   const revision = (prior?.revision || 0) + 1;
-  const members = roles.map(role => {
+  const mode = ["triage", "manual", "all"].includes(options.dispatchMode)
+    ? options.dispatchMode
+    : "all";
+  if (mode === "triage") {
+    const policySignals = options.policySignals || Object.keys(DEFAULT_SIGNAL_GUARDRAILS);
+    const triageJob = setJob(
+      r,
+      "triage",
+      "方案 " + revision + " · 主管分诊",
+      triagePrompt(packet, availableRoles, policySignals),
+      "",
+      r.main?.thread || "",
+      packet.submittedAt || null,
+    );
+    triageJob.role = "director";
+    if (packet.decisionReceipt) triageJob.decisionReceipt = packet.decisionReceipt;
+    r.team = {
+      id: r.number + "-" + revision,
+      revision,
+      mode: "triage",
+      phase: "triage",
+      availableRoles: [...availableRoles],
+      triageJob: triageJob.key,
+      triage: null,
+      skipped: [],
+      contextStamp,
+      packet,
+      members: [],
+    };
+    return;
+  }
+  const selectedRoles =
+    mode === "manual"
+      ? availableRoles.filter((role) => (options.selectedRoles || []).includes(role))
+      : [...availableRoles];
+  const skipped = availableRoles
+    .filter((role) => !selectedRoles.includes(role))
+    .map((role) => ({
+      role,
+      name: teamRoleName(role),
+      reason: "人工选择本次不唤醒",
+    }));
+  const members = selectedRoles.map(role => {
     const job=setJob(r,"adviser","方案 "+revision+" · "+teamRoleName(role),brief(role,packet),"",r.main?.thread || "",packet.submittedAt||null);
     job.role = role;
     if (packet.decisionReceipt) job.decisionReceipt=packet.decisionReceipt;
     return {role,key:job.key};
   });
-  r.team = { id: r.number + "-" + revision, revision, phase: "analysis", contextStamp, packet, members };
+  if (!members.length) {
+    const dirJob = setJob(
+      r,
+      "synthesis",
+      "方案 " + revision + " · 主管直出方案",
+      synthesis(packet, []),
+      "",
+      r.main?.thread || "",
+      packet.submittedAt || null,
+    );
+    dirJob.role = "director";
+    if (packet.decisionReceipt) dirJob.decisionReceipt = packet.decisionReceipt;
+    r.team = {
+      id: r.number + "-" + revision,
+      revision,
+      mode,
+      phase: "synthesis",
+      availableRoles: [...availableRoles],
+      triage: { signals: [], summary: "人工指定由主管直接提出三个方案。", enforcedRoles: [] },
+      skipped,
+      director: dirJob.key,
+      contextStamp,
+      packet,
+      members: [],
+    };
+    return;
+  }
+  r.team = {
+    id: r.number + "-" + revision,
+    revision,
+    mode,
+    phase: "analysis",
+    availableRoles: [...availableRoles],
+    triage:
+      mode === "manual"
+        ? {
+            signals: [],
+            summary:
+              "人工指定唤醒 " +
+              selectedRoles.map(teamRoleName).join("、") +
+              "（共 " +
+              selectedRoles.length +
+              " 个岗位）。",
+            enforcedRoles: [],
+          }
+        : null,
+    skipped,
+    contextStamp,
+    packet,
+    members,
+  };
+}
+
+export function addTeamRole(r, roleId, availableRoles, setJob) {
+  const t = r.team;
+  if (!t || ["adopted", "superseded"].includes(t.phase))
+    throw Error("当前没有可补充唤醒岗位的进行中方案。");
+  if (t.phase === "triage" || t.pending)
+    throw Error("主管正在分诊，请稍候完成后再补充岗位。");
+  const pool = [...new Set([...(t.availableRoles || []), ...availableRoles])];
+  if (!pool.includes(roleId))
+    throw Error("该岗位未在本项目中启用：" + roleId);
+  if (t.members.some((m) => m.role === roleId))
+    throw Error("该岗位已经在本次分析中：" + teamRoleName(roleId));
+  const job = setJob(
+    r,
+    "adviser",
+    "方案 " + t.revision + " · " + teamRoleName(roleId) + "（补充）",
+    brief(roleId, t.packet),
+    "",
+    r.main?.thread || "",
+    new Date().toISOString(),
+  );
+  job.role = roleId;
+  t.members.push({ role: roleId, key: job.key });
+  t.availableRoles = pool;
+  t.skipped = (t.skipped || []).filter((s) => s.role !== roleId);
+  if (t.director) {
+    const oldDir = r.jobs[t.director];
+    if (oldDir && ["queued", "running"].includes(oldDir.status)) {
+      observeReady(oldDir, ["superseded"]);
+      oldDir.status = "superseded";
+    }
+    delete t.director;
+  }
+  delete t.result;
+  t.phase = "analysis";
+  return job;
 }
 
 export async function advanceTeam(src, r, host, { save, launch, setJob }) {
   const t = r.team;
   if (t.pending) {
-    queueTeam(r, t.pending, t.pendingRoles, setJob, t.pendingStamp);
+    queueTeam(r, t.pending, t.pendingRoles, setJob, t.pendingStamp, t.pendingOptions || {});
+    save();
+    return;
+  }
+  if (t.phase === "triage") {
+    const job = r.jobs[t.triageJob];
+    if (!job || !["queued", "running"].includes(job.status)) return;
+    if (!job.thread) return launch(job);
+    job.checked = Date.now();
+    let snap;
+    try {
+      snap = await host.result(src.root, job.thread);
+      if (snap.usage) job.usage = snap.usage;
+      delete job.readFailures;
+    } catch (error) {
+      job.readFailures = (job.readFailures || 0) + 1;
+      if (job.readFailures >= 3) {
+        job.status = "error";
+        job.error = "读取主管分诊会话失败，可重试：" + error.message;
+      }
+      save();
+      return;
+    }
+    job.waitingFor = waitingFor(snap);
+    if (((job.waitingFor && !["failed","cancelled","canceled","completed","interrupted"].includes(snap.status)) ||
+      ["running", "pending", "idle"].includes(snap.status)) && snap.result?.availability !== "available") {
+      save();
+      return;
+    }
+    try {
+      if (snap.status !== "completed" || snap.result?.availability !== "available")
+        throw Error(snap.result?.message || "主管分诊未交付最终结果。");
+      const roster = t.availableRoles?.length ? t.availableRoles : advisers(src);
+      const decision = parseTriage(snap.result.text, roster, src, t.packet);
+      t.triage = {
+        signals: decision.signals,
+        summary: decision.summary,
+        enforcedRoles: decision.enforcedRoles,
+      };
+      t.skipped = decision.skipped;
+      job.status = "done";
+      delete job.waitingFor;
+      delete job.error;
+      job.finished = new Date().toISOString();
+      if (!decision.selectedRoles.length && decision.directResult) {
+        t.result = decision.directResult;
+        t.phase = "choice";
+      } else if (!decision.selectedRoles.length) {
+        const dirJob = setJob(
+          r,
+          "synthesis",
+          "方案 " + t.revision + " · 主管直出方案",
+          synthesis(t.packet, []),
+          "",
+          r.main?.thread || "",
+        );
+        dirJob.role = "director";
+        t.director = dirJob.key;
+        t.phase = "synthesis";
+      } else {
+        t.members = decision.selectedRoles.map((role) => {
+          const mj = setJob(
+            r,
+            "adviser",
+            "方案 " + t.revision + " · " + teamRoleName(role),
+            brief(role, t.packet),
+            "",
+            r.main?.thread || "",
+            t.packet.submittedAt || null,
+          );
+          mj.role = role;
+          if (t.packet.decisionReceipt) mj.decisionReceipt = t.packet.decisionReceipt;
+          return { role, key: mj.key };
+        });
+        t.phase = "analysis";
+      }
+    } catch (error) {
+      job.status = "error";
+      job.error = error.message;
+    }
     save();
     return;
   }
@@ -229,7 +595,10 @@ export async function advanceTeam(src, r, host, { save, launch, setJob }) {
     if (snap.status !== "completed" || snap.result?.availability !== "available") throw Error(snap.result?.message || "会话未交付最终结果。");
     if (member) job.report = report(snap.result.text);
     else {
-      t.result = choices(snap.result.text, t.members.map(m => m.role), t.packet);
+      const allowedRoles = t.members.length
+        ? ["director", ...t.members.map(m => m.role)]
+        : ["director", ...(t.availableRoles || [])];
+      t.result = choices(snap.result.text, allowedRoles, t.packet);
       t.phase = "choice";
     }
     job.status = "done";

@@ -984,6 +984,27 @@
 .ans .chat-mentions {
   margin-bottom: 4px;
 }
+.ans .triage-summary {
+  margin-block: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  border: 1px solid var(--edge);
+  background: color-mix(in srgb, var(--accent) 5%, var(--surface));
+  display: grid;
+  gap: 8px;
+}
+.ans .skipped-roles {
+  margin-top: 2px;
+}
+.ans .skipped-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-block: 5px;
+  border-top: 1px solid var(--edge);
+  font-size: 13px;
+}
 @media (max-width: 720px) {
   .ans .harness-split {
     grid-template-columns: 1fr;

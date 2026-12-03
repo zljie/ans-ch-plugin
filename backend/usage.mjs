@@ -45,12 +45,12 @@ export function usageRows(round, goals) {
     const name = goals.find(g => g.id === goal)?.title || team.packet.originalDraft?.title || team.result?.goal?.title || team.packet.request;
     row(goal,name).analyses++;
     versionGoals.set(team.revision,goal);
-    for (const key of [...team.members.map(m=>m.key), team.director]) if (round.jobs[key]) assign(round.jobs[key],goal);
+    for (const key of [team.triageJob, ...team.members.map(m=>m.key), team.director].filter(Boolean)) if (round.jobs[key]) assign(round.jobs[key],goal);
   }
   for (const job of Object.values(round.jobs || {})) {
     if (targets.has(job.key)) continue;
     // Earlier ANS releases kept replaced adviser jobs in the parent round with the generated revision in the title.
-    const rev = job.analysisRevision ?? (["adviser","synthesis"].includes(job.kind) ? Number(/^方案 (\d+) · /.exec(job.title)?.[1]) : null);
+    const rev = job.analysisRevision ?? (["triage","adviser","synthesis"].includes(job.kind) ? Number(/^方案 (\d+) · /.exec(job.title)?.[1]) : null);
     assign(job,versionGoals.get(rev) || (round.goals.length === 1 ? round.goals[0] : shared));
   }
   if (round.main?.thread) meter(round.main.thread,shared,round.main.usage);
