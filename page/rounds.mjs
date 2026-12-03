@@ -1,0 +1,777 @@
+import { decisionDesk } from "./decisions.mjs";
+import { coverageRows, usageRows } from "./review.mjs";
+import { jobRow, phaseStatus, queueSummary } from "./jobs.mjs";
+import { teamPanel, teamRequestForm, requestToken } from "./team.mjs";
+import { goalOverview, showCommitment, followUp } from "./agile.mjs";
+import { el, btn, dialog, errorLine } from "../shared/ui.mjs";
+const phases = {
+  intake: "收集诉求",
+  director: "导演分析中",
+  clarify: "等待澄清",
+  goals: "核对 Goal",
+  pm: "产品经理拆分中",
+  architect: "技术架构师拆分中",
+  plan: "核对任务拆分",
+  build: "构建中",
+  built: "等待手动回归",
+  test: "回归测试中",
+  review: "用户 Review",
+  closed: "已结束",
+  rolled: "已结转",
+};
+const roles = {
+  developer_agent: "开发",
+  database_agent: "DBA",
+  test_agent: "测试",
+};
+const list = (xs) =>
+  el(
+    "ul",
+    {},
+    xs.map((x) => el("li", {}, x)),
+  );
+const box = (title, ...parts) =>
+  el("section", { class: "round-box" }, el("h3", {}, title), parts);
+const threadLink = (id) =>
+  el(
+    "a",
+    { href: "codex://threads/" + encodeURIComponent(id) },
+    "在 Codex 中打开",
+  );
+export function roundPanel(
+  shell,
+  model,
+  invoke,
+  refresh,
+  focused = "",
+  focus = () => {},
+) {
+  const master = model.round,
+    lane = master?.lanes.find((l) => l.id === focused);
+  const r = lane
+      ? {
+          ...master,
+          ...lane,
+          main: master.main,
+          questions: master.questions,
+          goalHash: master.goalHash,
+        }
+      : master,
+    n = model.selectedNumber;
+  const panel = el("div", { class: "round-work" }),
+    msg = el("p", { role: "status", class: "muted" });
+  const request = async (op, p = {}, prepare) => {
+    const params = {
+      expectedRoot: model.root,
+      number: n,
+      op,
+      ...(lane &&
+      [
+        "build",
+        "test",
+        "review",
+        "retry",
+        "carrySelection",
+        "revise",
+        "refineCarry",
+      ].includes(op)
+        ? { lane: lane.id }
+        : {}),
+      ...p,
+    };
+    let result = await invoke("roundAction", params, prepare);
+    if (result?.analysisConfirmation) {
+      const warning = result.analysisConfirmation;
+      const { d, content } = dialog(shell, "是否再启动一轮团队分析？");
+      const proceed = await new Promise((resolve) => {
+        d.addEventListener("close", () => resolve(d.returnValue === "continue"), { once:true });
+        content.append(el("p", {}, "这个方向已分析 " + warning.priorAnalyses + " 版。继续将再次调用团队岗位。"),
+          el("footer", {}, btn("先不重算", () => d.close()), btn("继续启动新分析", () => d.close("continue"), "primary")));
+      });
+      if (!proceed) throw Error("已取消本次重新分析。");
+      result = await invoke("roundAction", { ...params, ...(warning.token ? {token:warning.token}:{}),
+        ...(warning.chatToken ? {chatToken:warning.chatToken}:{}), usageConfirmation:warning.hash });
+      if (result?.analysisConfirmation) throw Error("团队分析次数已变化，请重新核对。");
+    }
+    return result;
+  };
+  const update = () => refresh();
+  function act(label, fn, cls = "") {
+    const b = btn(
+      label,
+      async () => {
+        if (b.disabled) return;
+        b.disabled = true;
+        msg.replaceChildren();
+        try {
+          await fn();
+        } catch (e) {
+          msg.replaceChildren(errorLine(e));
+        } finally {
+          b.disabled = false;
+        }
+      },
+      cls,
+    );
+    return b;
+  }
+  function action(label, op, p = {}, cls = "") {
+    return act(
+      label,
+      async () => {
+        await request(op, p);
+        await update();
+      },
+      cls,
+    );
+  }
+  const open = act(
+    "开启新迭代",
+    async () => {
+      const a = await request("open", { number: model.nextNumber });
+      await refresh(a.number);
+    },
+    r ? "" : "primary",
+  );
+  if (!r) {
+    panel.append(
+      el("div", { class: "round-actions" }, open),
+      el(
+        "p",
+        { class: "muted" },
+        n
+          ? "上一版的迭代可在此回看。开启新轮时，未完成事项保留原编号。"
+          : "开启迭代后可以提出诉求，团队分析并给出三个方案供你选择。",
+      ),
+      msg,
+    );
+    return panel;
+  }
+  const closed = ["closed", "rolled"].includes(master.phase);
+  const canAnalyze = ["intake", "clarify", "goals", "plan"].includes(master.phase);
+  const teamActive = master.team && master.team.phase !== "adopted";
+  async function chat() {
+    const { d, content } = dialog(shell, "迭代 " + n + " · 主会话");
+    const log = el("div", { class: "conversation" }),
+      note = el("p", { role: "status" }),
+      input = el("textarea", {
+        rows: 3,
+        "aria-label": "发给主会话的诉求",
+        placeholder: "说清想做什么，或补充上一条诉求…",
+      });
+    let token = requestToken(), busy = false;
+    input.oninput = () => { token = requestToken(); };
+    const send = btn("提交诉求并交团队分析", () => submit(true), "primary");
+    const chatOnly = btn(canAnalyze ? "仅补充主会话" : "发送到主会话", () => submit(false), canAnalyze ? "" : "primary");
+    const intro = el("div", { class: "chat-intro" }),
+      compose = el("div", { class: "chat-compose" }, input, el("footer", {}, chatOnly, canAnalyze && send));
+    async function submit(toTeam) {
+      const original = input.value.trim();
+      if (!original || busy) return;
+      busy = true;
+      send.disabled = chatOnly.disabled = input.readOnly = true;
+      try {
+        if (toTeam) {
+          await request("teamRequest", { text: original, token, chatToken: token, replace: true },
+            (p) => request("say", { text: p.text, token: p.chatToken }));
+          d.close();
+        } else {
+          await request("say", { text: original, token });
+          input.value = "";
+          token = requestToken();
+          await read();
+        }
+      } catch (e) {
+        note.replaceChildren(errorLine(e));
+      } finally {
+        busy = false;
+        send.disabled = chatOnly.disabled = input.readOnly = false;
+      }
+    }
+    const guidance = el("div", {
+      class: "chat-guidance",
+      "aria-live": "polite",
+    });
+    const chatDecisions = el("div", {});
+    let decisionSnapshot = "";
+    content.append(
+      intro,
+      guidance,
+      chatDecisions,
+      r.questions.length && box("导演待澄清", list(r.questions)),
+      log,
+      !closed && compose,
+      note,
+    );
+    let reading = false, reread = false;
+    async function read(force = false) {
+      if (!d.open) return;
+      if (reading) { if (force) reread = true; return; }
+      reading = true;
+      try {
+        const c = await request("chat");
+        if (!d.open) return;
+        intro.replaceChildren(
+          el(
+            "span",
+            { class: "muted" },
+            c.archived ? "已归档 · 对话快照" : "迭代 " + n + " 专属会话",
+          ),
+          c.thread && !c.archived
+            ? c.guidanceBound
+              ? threadLink(c.thread)
+              : btn("连接实时状态后进入 Codex", async (e) => {
+                  e.currentTarget.disabled = true;
+                  try {
+                    await request("nativeGuidance");
+                    await read();
+                  } catch (err) {
+                    note.replaceChildren(errorLine(err));
+                    if (d.open) await read();
+                  }
+                })
+            : "",
+        );
+        const signature = JSON.stringify(c.decisionDesk);
+        if (signature !== decisionSnapshot) {
+          decisionSnapshot = signature;
+          const shared = decisionDesk(shell, c.decisionDesk, "chat", request, () => read(true), c.archived || closed);
+          chatDecisions.replaceChildren(...(shared ? [shared] : []));
+        }
+        if (c.decisionDesk?.mode === "decisions" && c.decisionDesk.items?.length) {
+          guidance.replaceChildren(el("p", {}, "可在下方处理本轮决定，输入框中的普通发言继续作为 Intake。"));
+        } else if (c.nextAction) {
+          guidance.replaceChildren(
+            el("b", {}, "工作台下一步"),
+            el("p", {}, c.nextAction.message),
+            btn("回面板 · " + c.nextAction.label, () => d.close()),
+          );
+        }
+        const messages = c.turns.flatMap((t) =>
+          t.messages
+            .filter((m) => !m.service)
+            .map((m) =>
+              el(
+                "article",
+                { class: "utterance" },
+                el("b", {}, m.role === "user" ? "你 · Intake" : "主会话"),
+                el("p", {}, m.text),
+              ),
+            ),
+        );
+        for (const m of c.panelDecisions || [])
+          messages.push(
+            el(
+              "article",
+              { class: "utterance" },
+              el("b", {}, m.kind === "request" ? "你 · Intake" : "面板决定 · " + m.by),
+              el("p", {}, m.text),
+            ),
+          );
+        log.replaceChildren(
+          ...(messages.length
+            ? messages
+            : [el("p", { class: "muted" }, "可以从一句业务诉求开始。")]),
+        );
+        if (c.turns.at(-1)?.status === "running" && !busy)
+          note.textContent = "主会话正在回复…";
+        else if (!busy && !note.querySelector("[role=alert]"))
+          note.textContent = "";
+      } catch (e) {
+        note.replaceChildren(errorLine(e));
+      } finally {
+        reading = false;
+        if (reread) { reread = false; void read(); }
+      }
+    }
+    await read();
+    if (!d.open) return;
+    const timer = setInterval(read, 5500);
+    d.addEventListener(
+      "close",
+      () => {
+        clearInterval(timer);
+        update();
+      },
+      { once: true },
+    );
+  }
+  function form(title, fields, submit, fn) {
+    const { d, content } = dialog(shell, title),
+      inputs = {},
+      f = el("form", {}),
+      err = el("p", { role: "status" });
+    for (const [k, label] of fields) {
+      inputs[k] = el("input", { required: true, maxlength: 600 });
+      f.append(el("label", {}, label, inputs[k]));
+    }
+    const ok = el("button", { type: "submit", class: "primary" }, submit);
+    f.append(el("footer", {}, ok), err);
+    content.append(f);
+    f.onsubmit = async (e) => {
+      e.preventDefault();
+      ok.disabled = true;
+      try {
+        await fn(
+          Object.fromEntries(
+            Object.entries(inputs).map(([k, input]) => [k, input.value]),
+          ),
+        );
+        d.close();
+        await update();
+      } catch (e) {
+        err.replaceChildren(errorLine(e));
+        ok.disabled = false;
+      }
+    };
+  }
+  const actions = el(
+    "div",
+    { class: "round-actions" },
+    (!closed || r.main) &&
+      act(
+        closed ? "查看主会话" : "进入主会话",
+        chat,
+        ["intake", "clarify"].includes(r.phase) &&
+          !master.replySuggestions?.length
+          ? "primary"
+          : "",
+      ),
+    open,
+  );
+  if (!closed && !lane && canAnalyze && !teamActive)
+    actions.prepend(btn("提出诉求，让团队给方案", () => teamRequestForm(shell, request, update), "primary"));
+  const legacy = el("details", { class: "round-box" }, el("summary", {}, "整理已有 Intake"));
+  if (!closed && !lane && !teamActive && ["intake", "clarify", "goals"].includes(r.phase)) {
+    if (r.phase === "clarify" && r.draftRows.length) {
+      if (!r.replySuggestions?.length) legacy.append(action("同步主会话答复", "sync"));
+    } else if (r.intakes.length || r.phase === "clarify") {
+      legacy.append(action(r.phase === "clarify" ? "提交澄清给导演" : r.phase === "goals" ? "重新整理诉求" : "迭代启动", "plan"));
+    }
+  }
+  if (!closed && r.phase === "plan" && (lane || !master.lanes.length))
+    actions.append(
+      btn(
+        "核对本轮承诺",
+        () => showCommitment(shell, r, request, update),
+        "primary",
+      ),
+      lane && !r.plan.length && action("交产品经理细化", "refineCarry"),
+      !!r.stories.length &&
+        btn("退回调整拆分", () =>
+          form(
+            "调整拆分",
+            [["reason", "希望调整哪些任务或依赖？"]],
+            "交架构师调整",
+            (v) => request("revise", v),
+          ),
+        ),
+      !lane && r.late > 0 && action("补入新增诉求", "plan"),
+    );
+  if (
+    !closed &&
+    (r.phase === "built" ||
+      (r.phase === "review" &&
+        r.goals.some((id) => !["accepted", "carry"].includes(r.outcomes[id]))))
+  )
+    actions.append(
+      action(r.phase === "review" ? "重新测试" : "测试", "test", {}, "primary"),
+    );
+  if (
+    !closed &&
+    !lane &&
+    ["intake", "clarify", "goals", "review", "built", "plan"].includes(r.phase)
+  )
+    actions.append(
+      act("结束迭代", async () => {
+        const undecided = r.goals.filter(
+          (id) => !["accepted", "carry"].includes(r.outcomes[id]),
+        );
+        const { d, content } = dialog(shell, "结束迭代 " + n);
+        content.append(
+          el(
+            "p",
+            {},
+            undecided.length
+              ? "这些 Goal 将结转到下一轮：" + undecided.join("、")
+              : "结束本轮后，可以单独归档主会话。未定 Intake 将在下一轮继续。",
+          ),
+          btn(
+            "确认结束并保留未完成项",
+            async () => {
+              try {
+                await request("finish", { carryRemaining: true });
+                d.close();
+                await update();
+              } catch (e) {
+                content.append(errorLine(e));
+              }
+            },
+            "primary",
+          ),
+        );
+      }),
+    );
+  if (closed && r.main && !r.archived)
+    actions.append(action("归档本轮主会话", "archive"));
+  if (lane) panel.append(btn("‹ 返回迭代决策", () => focus(""), "textbtn"));
+  panel.append(
+    el(
+      "div",
+      { class: "round-heading" },
+      el(
+        "strong",
+        {},
+        lane
+          ? lane.id + " · " + phaseStatus(r, phases)
+          : r.phase === "clarify" && r.draftRows.length
+            ? "按 Goal 澄清与推进"
+            : r.lanes?.length && r.phase === "goals"
+              ? "按 Goal 推进"
+              : phaseStatus(r, phases),
+      ),
+      r.from && el("small", {}, "承接迭代 " + r.from),
+      r.archived && el("span", { class: "pill" }, "主会话已归档"),
+    ),
+    actions,
+    msg,
+  );
+  if (!lane && master.nextAction)
+    panel.append(
+      el(
+        "p",
+        { class: "next-action" },
+        el("b", {}, "下一步　"),
+        master.nextAction.message,
+      ),
+    );
+  if (!lane) {
+    const desk = decisionDesk(shell, master.decisionDesk, "panel", request, update, closed);
+    if (desk) panel.append(desk);
+    const team = teamPanel(shell, model, request, update, focus);
+    const overview = goalOverview(
+      shell,
+      model,
+      request,
+      update,
+      focus,
+      phases,
+      closed,
+      team,
+    );
+    if (team && !team.parentNode) panel.append(team);
+    if (overview) panel.append(overview);
+  }
+  if (legacy.childElementCount > 1) panel.append(legacy);
+  if (master.followDue)
+    panel.append(followUp(shell, master, request, update, closed));
+  if (r.pendingCarry)
+    panel.append(
+      el(
+        "p",
+        { class: "muted" },
+        "本轮已开启，正在补同步上轮主会话的最后几条 Intake。",
+      ),
+    );
+  if (r.lastError) panel.append(el("p", { class: "warning" }, r.lastError));
+  const intakeRows = r.intakes.map((i) => {
+    const labels = {
+      open: "待澄清",
+      deferred: "暂缓，结转",
+      dismissed: "已取消",
+    };
+    const line = el(
+      "div",
+      { class: "intake-row" },
+      el("small", {}, i.id.split(":").slice(0, 3).join(" · ")),
+      el("p", {}, i.text),
+    );
+    if (
+      closed ||
+      Array.isArray(i.decision) ||
+      !["intake", "clarify", "goals"].includes(r.phase)
+    )
+      line.append(
+        el(
+          "small",
+          {},
+          Array.isArray(i.decision)
+            ? i.decision.join("、")
+            : labels[i.decision],
+        ),
+      );
+    else {
+      const s = el(
+        "select",
+        { "aria-label": "诉求处理方式" },
+        Object.entries(labels).map(([v, t]) => el("option", { value: v }, t)),
+      );
+      s.value = i.decision;
+      s.onchange = async () => {
+        try {
+          await request("disposition", { id: i.id, value: s.value });
+          await update();
+        } catch (e) {
+          msg.replaceChildren(errorLine(e));
+          s.value = i.decision;
+        }
+      };
+      line.append(s);
+    }
+    if (!closed && !lane && canAnalyze && !teamActive && i.decision === "open" && !i.question) {
+      line.append(action("交团队分析", "teamRequest", { intakeId: i.id, token: requestToken() }));
+    }
+    return line;
+  });
+  if (!lane)
+    panel.append(
+      el(
+        "details",
+        {
+          class: "round-box intake-history",
+          open:
+            r.phase === "intake" ||
+            (r.phase === "clarify" && !master.draftRows.length),
+        },
+        el("summary", {}, "本轮 Intake · " + r.intakes.length),
+        !closed && action("同步主会话", "sync"),
+        ...intakeRows,
+        !intakeRows.length &&
+          el(
+            "p",
+            { class: "muted" },
+            "提交第一条诉求后，这里会保留原话，团队将开始分析。",
+          ),
+      ),
+    );
+  if (!teamActive && r.late && r.phase !== "intake")
+    panel.append(
+      el(
+        "p",
+        { class: "muted" },
+        "规划快照后新增 " + r.late + " 条 Intake，可补充规划，或在下轮继续。",
+      ),
+    );
+  if (r.director?.deferred?.length)
+    panel.append(
+      box(
+        "建议暂缓",
+        list(r.director.deferred.map((x) => x.id + " · " + x.reason)),
+      ),
+    );
+  if (r.carried.length && (lane || !master.lanes.length))
+    panel.append(
+      box(
+        "上轮未完成任务",
+        r.carried.map((id) => {
+          const c = model.cards.find((c) => c.id === id),
+            picked = r.selectedCarry.includes(id),
+            check = el("input", {
+              type: "checkbox",
+              checked: picked,
+              disabled:
+                closed ||
+                !["intake", "clarify", "goals", "plan"].includes(r.phase),
+            });
+          check.onchange = async () => {
+            try {
+              await request("carrySelection", {
+                task: id,
+                include: check.checked,
+              });
+              await update();
+            } catch (e) {
+              check.checked = picked;
+              msg.replaceChildren(errorLine(e));
+            }
+          };
+          return el(
+            "label",
+            { class: "pick" },
+            check,
+            id +
+              " · " +
+              (c?.title || "查看原任务") +
+              " · " +
+              (picked ? "纳入本轮构建" : "保留待澄清"),
+          );
+        }),
+      ),
+    );
+  if (r.stories.length)
+    panel.append(
+      box(
+        "产品故事与验收用例",
+        r.stories.map((s) =>
+          el(
+            "details",
+            { class: "file", open: r.phase === "plan" },
+            el("summary", {}, s.goal + " · " + s.title),
+            el("p", {}, "验收 · " + s.ac),
+            el("p", {}, "正向 · " + s.positive),
+            el("p", {}, "反向 · " + s.negative),
+          ),
+        ),
+      ),
+    );
+  if (r.plan?.length)
+    panel.append(
+      box(
+        "任务拆分 · " + r.plan.length,
+        r.plan.map((t) =>
+          el(
+            "details",
+            { class: "file", open: r.phase === "plan" },
+            el(
+              "summary",
+              {},
+              (t.existingTask || t.key) +
+                " · " +
+                t.title +
+                " · " +
+                roles[t.role],
+            ),
+            el(
+              "p",
+              {},
+              "Story · " +
+                (r.stories.find((s) => s.key === t.story)?.title || t.story),
+            ),
+            el("p", {}, t.work),
+            el("p", {}, "验证 · " + t.method),
+            el(
+              "small",
+              {},
+              "依赖 " +
+                (t.depends.join("、") || "无") +
+                "　证据 " +
+                t.evidence.join("、"),
+            ),
+          ),
+        ),
+      ),
+    );
+  if (r.signedCommitment)
+    panel.append(
+      el(
+        "details",
+        { class: "round-box" },
+        el("summary", {}, "已确认的本次构建承诺"),
+        el("small", {}, r.signedCommitment.at),
+        r.signedCommitment.rows.map((x) =>
+          el(
+            "p",
+            {},
+            (x.include ? "纳入" : "保留") +
+              " · " +
+              (x.taskId || x.id) +
+              " · " +
+              x.title +
+              " · " +
+              x.role,
+          ),
+        ),
+      ),
+    );
+  // A carried task can be referenced by both its iteration and its Goal.
+  const jobs = new Map(r.jobs.map((job) => [job.key, { job, goal: lane?.id }]));
+  if (!lane) for (const child of master.lanes)
+    for (const job of child.jobs) jobs.set(job.key, { job, goal: child.id });
+  if (jobs.size) {
+    const summary = !closed && queueSummary(r.queue, lane ? "本 Goal " : "本轮");
+    const runs = el("details", {
+      class: "round-box agent-runs",
+      open: !closed && ["director", "pm", "architect", "build", "test"].includes(r.phase),
+    }, el("summary", {}, "Agent 运行 · " + jobs.size, summary && el("span", { class: "queue-summary" }, summary)));
+    for (const { job, goal } of jobs.values()) {
+      const title = !lane && goal && !job.title.includes(goal) ? goal + " · " + job.title : job.title;
+      const row = jobRow(job, !closed, title);
+      if (job.summary) row.append(el("p", {}, job.summary));
+      if (job.error) row.append(el("p", { class: "error" }, job.error));
+      if (!closed && !["adviser", "synthesis"].includes(job.kind) && ["error", "dispatch-error"].includes(job.status))
+        row.append(action("重试此任务", "retry", { key: job.key, ...(goal ? { lane: goal } : {}) }));
+      runs.append(row);
+    }
+    panel.append(runs);
+  }
+  const refreshUsage = async (op, params = {}) => {
+    await request(op, params);
+    await update();
+    const refreshed = shell.querySelector(".goal-usage");
+    if (refreshed) refreshed.open = true;
+  };
+  const usage = usageRows(master.usage, lane?.id, !lane && !closed ? master.usagePolicy : null,
+    (limit) => refreshUsage("setUsagePolicy", {reanalysisLimit:limit}),
+    () => refreshUsage("measureUsage"));
+  if (usage) panel.append(usage);
+  for (const g of r.guide) {
+    const decision = r.outcomes[g.id];
+    const controls = el("div", { class: "round-actions" });
+    if (!closed && r.phase === "review" && decision !== "accepted") {
+      const accept = action("确认验收", "review", {
+        goal: g.id,
+        decision: "accept",
+      });
+      accept.disabled = !g.canAccept || !!g.coverage?.items?.some((item) => item.status !== "valid" || !item.accepted);
+      controls.append(
+        accept,
+        action("结转下轮", "review", { goal: g.id, decision: "carry" }),
+        btn("退回修复", () =>
+          form(
+            "退回 " + g.id,
+            [
+              ["reason", "实际观测及需修复的问题"],
+              ["taskIds", "需退回的原 Task 编号（以空格或逗号分隔）"],
+            ],
+            "退回原任务",
+            (v) =>
+              request("review", {
+                goal: g.id,
+                decision: "repair",
+                reason: v.reason,
+                tasks: v.taskIds.trim().split(/[，,\s]+/),
+              }),
+          ),
+        ),
+      );
+    }
+    panel.append(
+      box(
+        g.id + " · Review 指南 · " + g.result,
+        el("code", {}, g.ref),
+        coverageRows(g.coverage),
+        el("small", {}, "本次复核 Task · " + g.tasks.join("、")),
+        list(
+          g.checks.map((c) =>
+            el(
+              "div",
+              {},
+              el("b", {}, c.step),
+              el("p", {}, "预期 · " + c.expected),
+              el("p", {}, "实际 · " + c.observed),
+              el("code", {}, c.evidence.join("、")),
+            ),
+          ),
+        ),
+        g.gaps.length > 0 && list(g.gaps),
+        el(
+          "p",
+          {},
+          decision
+            ? { accepted: "已验收", repair: "已退回", carry: "待结转" }[
+                decision
+              ]
+            : "待人工 Review",
+        ),
+        !g.canAccept &&
+          el(
+            "p",
+            { class: "muted" },
+            "确认验收需要当前回归证据和 ANS Goal 中覆盖各项的 Owner 验收记录。",
+          ),
+        controls,
+      ),
+    );
+  }
+  return panel;
+}

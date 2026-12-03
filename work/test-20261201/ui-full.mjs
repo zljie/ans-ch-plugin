@@ -1,0 +1,40 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import {createRequire} from 'node:module';
+import {pathToFileURL} from 'node:url';
+import {host,base,root,temp,dataDir,put,read,history,threads,regressions,peakJobs} from './fixture.mjs';
+const out=path.join(base,'work/test-20261201'), require=createRequire(import.meta.url);
+const {chromium}=require('/opt/homebrew/lib/node_modules/@codexhost/cli/node_modules/@codexhost/cli-darwin-arm64/app/web-modules/node_modules/playwright-core');
+const dir=path.join(os.homedir(),'.codexhost/host-extensions/ans-sprint'),gen=path.join(dir,JSON.parse(fs.readFileSync(path.join(dir,'active.json'))).generation);
+const {activate}=await import(pathToFileURL(path.join(gen,'backend/index.mjs')).href),handlers=new Map();
+const stop=activate({extensionDir:gen,dataDir,readSettings:async()=>({projectDir:root}),handle:(k,h)=>handlers.set(k,h)},async()=>[],host);
+const events=[],times=[],errors=[],round=()=>JSON.parse(read('wiki/iterations/ITER-1.json'));
+const stamp=(step,detail)=>{times.push({step,detail,time:new Date().toISOString()});console.log('PASS '+step+' · '+detail);};
+const b=await chromium.launch({channel:'chrome',headless:true}),ctx=await b.newContext({locale:'zh-CN',viewport:{width:1380,height:920}}),page=await ctx.newPage();page.setDefaultTimeout(65000);page.on('pageerror',e=>errors.push(String(e)));
+await ctx.exposeFunction('callANS',async(k,v)=>{if(k==='roundAction')events.push({op:v.op,number:v.number,lane:v.lane||null,time:new Date().toISOString()});const res=await handlers.get(k)(v);assert.deepEqual(JSON.parse(JSON.stringify(res)),res);return res;});
+await ctx.route('http://ans.test/**',route=>{const u=new URL(route.request().url()).pathname;if(u==='/')return route.fulfill({contentType:'text/html',body:'<meta charset="utf-8"><link rel="stylesheet" href="/page/style.css"><div id="root"></div><script type="module">import {mount} from "/page/index.mjs";mount(root,{signal:new AbortController().signal,backend:{invoke:callANS},storage:{onChange:()=>()=>{}}});</script>'});if(!/^\/(page|shared)\/[a-z-]+\.(mjs|css)$/.test(u))return route.abort();return route.fulfill({contentType:u.endsWith('css')?'text/css':'text/javascript',body:fs.readFileSync(path.join(gen,u.slice(1)))});});
+const btn=(name,scope=page)=>scope.getByRole('button',{name,exact:true}),dialog=()=>page.getByRole('dialog');
+const send=async text=>{const d=dialog();await d.getByLabel('发给主会话的诉求').fill(text);await btn('发送到主会话',d).click();await d.locator('.utterance').getByText(text,{exact:true}).waitFor();};
+const guide=result=>page.locator('.round-box').filter({has:page.getByRole('heading',{name:'GOAL-001 · Review 指南 · '+result,exact:true})});
+const still=async fn=>{for(let n=0;n<280;n++){if(fn())return;await new Promise(r=>setTimeout(r,250));}throw Error('状态断言超时');};
+let passed=false;
+try{
+ await page.goto('http://ans.test/');await btn('开启新迭代').click();await btn('进入主会话').waitFor();assert.equal(history.length,0);assert.deepEqual(fs.readdirSync(path.join(root,'raw/goals')),[]);stamp('01 开轮','无需日期，未触发派工');
+ await btn('进入主会话').click();await dialog().getByText('请说明诉求',{exact:true}).waitFor();await send('编辑设备后需要能回查变更记录');await page.keyboard.press('Escape');await page.getByText('本轮 Intake · 1',{exact:true}).waitFor();
+ await btn('迭代启动').click();await still(()=>round().phase==='clarify'&&round().relays.some(x=>x.state==='sent'));await btn('进入主会话').click();await send('需要保留原值和新值');await page.keyboard.press('Escape');const candidate=page.locator('.reply-card');await btn('确认并更新草案',candidate).waitFor();assert.match(await candidate.locator('blockquote').innerText(),/需要保留原值和新值/);await candidate.screenshot({path:path.join(out,'01-candidate.png')});await btn('确认并更新草案',candidate).click();await btn('单独确认此 Goal').waitFor();assert.deepEqual(fs.readdirSync(path.join(root,'raw/goals')),[]);stamp('02 澄清','原话确认只更新草案，Goal 尚未落盘');
+ await btn('单独确认此 Goal').click();await dialog().getByLabel('Goal Owner',{exact:true}).fill('测试 Owner');await dialog().getByLabel('人工确认的原话或依据').fill('隔离轮次：批准设备编辑可追溯');await btn('确认并交产品经理',dialog()).click();
+ await btn('核对本轮承诺').waitFor();await btn('核对本轮承诺').click();await dialog().getByRole('heading',{name:'本次纳入 · 3'}).waitFor();assert.equal(history.filter(j=>j.kind==='build').length,0);await dialog().screenshot({path:path.join(out,'02-commitment.png')});stamp('03 构建承诺','3 个角色待确认，确认前 0 次构建派工');await btn('确认派工',dialog()).click();
+ await btn('测试').waitFor();assert.equal(regressions,0);assert.equal(history.filter(j=>j.kind==='build').length,3);stamp('04 构建','3 个 Task 均交付，回归仍待人工启动');await btn('测试').click();
+ await guide('FAIL').waitFor();assert.equal(await btn('确认验收',guide('FAIL')).isEnabled(),false);await guide('FAIL').screenshot({path:path.join(out,'03-failed-review.png')});stamp('05 首次回归','仅空格的设备名被意外接受，验收入口禁用');
+ await btn('退回修复',guide('FAIL')).click();await dialog().getByLabel('实际观测及需修复的问题').fill('空格名称应被拒绝');await dialog().getByLabel(/需退回的原 Task 编号/).fill('TASK-002');await btn('退回原任务',dialog()).click();await btn('测试').waitFor();assert.equal(history.filter(j=>j.kind==='build').length,4);await btn('测试').click();await guide('PASS').waitFor();
+ assert.equal(await btn('确认验收',guide('PASS')).isEnabled(),false);stamp('06 修复复测','仅 TASK-002 返工，第二次回归通过；缺少 Owner 记录仍不能验收');
+ const f='raw/goals/GOAL-001.md';put(f,read(f).replace('## 来源 Intake','| '+new Date().toISOString()+' | STORY-001#AC-01 | accepted | 测试 Owner | 隔离测试的人工签收记录 | 回归指南 |\n\n## 来源 Intake'));
+ await btn('刷新').click();await still(()=>true);await btn('确认验收',guide('PASS')).click();await guide('PASS').getByText('已验收',{exact:true}).waitFor();await guide('PASS').screenshot({path:path.join(out,'04-owner-review.png')});stamp('07 人工 Review','隔离项目补入测试 Owner 原始签收记录后，面板允许确认验收');
+ await btn('‹ 返回迭代决策').click();await btn('进入主会话').click();await send('下一轮再讨论批量导入的审计，我还没想清楚');await page.keyboard.press('Escape');await btn('结束迭代').click();await btn('确认结束并保留未完成项',dialog()).click();await btn('归档本轮主会话').click();await page.getByText('主会话已归档',{exact:true}).waitFor();
+ const old=round();assert.equal(old.phase,'closed');assert.equal(threads.get(old.main.thread).archived,true);await btn('开启新迭代').click();await page.getByRole('heading',{name:'迭代 2',exact:true}).waitFor();await page.getByText('下一轮再讨论批量导入的审计，我还没想清楚',{exact:true}).first().waitFor();
+ await btn('进入主会话').click();await dialog().getByText('请说明诉求',{exact:true}).waitFor();await page.keyboard.press('Escape');const second=JSON.parse(read('wiki/iterations/ITER-2.json'));assert.notEqual(second.main.thread,old.main.thread);assert.ok(!second.goals.includes('GOAL-001'));assert.equal(peakJobs,1);stamp('08 结转与归档','上轮主会话归档，新轮获得独立会话；已验收 Goal 不结转，未定诉求仍可见');
+ assert.deepEqual(errors,[]);passed=true;
+}catch(e){console.error(String(e).slice(-1300));console.error('UI STATE\n'+(await page.locator('.ans').allInnerTexts()).join('').slice(-2100));await page.screenshot({path:path.join(out,'ui-at-failure.png')}).catch(()=>{});process.exitCode=1;}
+finally{stop();await b.close();fs.writeFileSync(path.join(out,'ui-round.json'),JSON.stringify({status:passed?'PASS':'FAIL',clock:'Host 调度器正常轮询',threadIntegration:'模拟 Host Thread',events,times,errors,roleJobs:history.map(({kind,task,title})=>({kind:kind||'main',task:task||'',title})),regressions,peakJobs},null,2));if(passed)fs.rmSync(temp,{recursive:true,force:true});else fs.writeFileSync(path.join(out,'fixture-at-failure.txt'),temp);}

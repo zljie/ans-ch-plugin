@@ -1,0 +1,39 @@
+{
+  "manifestVersion": 2,
+  "id": "ans-sprint",
+  "version": "1.7.0",
+  "name": {
+    "en": "ANS Sprint Workbench",
+    "zh-CN": "ANS 迭代工作台"
+  },
+  "description": {
+    "zh-CN": "在迭代内提出诉求，比较团队给出的三个 Goal 方案，选定后自动拆分，人工发起构建、回归与验收。",
+    "en": "Submit an iteration request, compare three team proposals, and choose a goal for automatic planning. Control build, regression and acceptance from the board."
+  },
+  "details": {
+    "zh-CN": "## 从诉求到 Goal\n开启本地项目迭代。在面板提交诉求或选取现有 Goal 草案，项目启用的岗位分别分析，导演汇总三个交付方案。比较范围、取舍和验收方式，采用一个方案、基于它补充或输入自己的方案。确认后产品经理和架构师接续拆解。\n\n## 执行与验收\n核对任务后启动构建，再单独启动回归。看板展示交接、证据和阻塞，业务验收由有权的人记录。未完成事项可结转至下一轮。\n\n## 主会话与交接\n在迭代主会话核对待办、提交决定并查看接手岗位。任务详情支持前置和后继跳转，Review 按标准展示有效证据与未完成项。按 Goal 查看用量与重算提醒。",
+    "en": "## From intake to a goal\nOpen an iteration in a local project. Submit a request or an existing goal draft for independent specialist analysis. The director proposes three delivery options with scope, tradeoffs and acceptance examples. Choose an option, amend it or propose your own. On confirmation the product manager and architect prepare stories and tasks.\n\n## Delivery and acceptance\nReview the planned tasks, then explicitly start build and regression. Inspect handoffs, evidence and blockers on the board. Record human acceptance and carry unfinished work into the next iteration.\n\n## Iteration decisions and handoffs\nReview the same pending decisions in iteration chat and on the board, and follow the resulting handoff. Inspect upstream and downstream tasks, evidence per acceptance criterion, and measured usage per goal."
+  },
+  "categories": [
+    "workflow",
+    "tools"
+  ],
+  "page": {
+    "apiVersion": 1,
+    "entry": "page/index.mjs",
+    "style": "page/style.css",
+    "title": {
+      "en": "ANS Sprint",
+      "zh-CN": "ANS 迭代"
+    }
+  },
+  "backend": {
+    "apiVersion": 1,
+    "entry": "backend/index.mjs"
+  },
+  "screenshots": [
+    "assets/decisions.png",
+    "assets/preview.png"
+  ],
+  "icon": "assets/icon.png"
+}

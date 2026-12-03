@@ -1,0 +1,2354 @@
+import {deskMode,deskState,deskNeedsPoll,deskView,receiptView,resolveCommand,legacyItem,legacyOption,relayFor,classify,needsAck,bindNativeQuestions} from "./decisions.mjs";
+import { analysisCount, usageRows } from "./usage.mjs";
+import { readMeters } from "./meters.mjs";
+import { directDependencies, reviewCoverage } from "./coverage.mjs";
+import { observeReady, firstAttempt, timing, queueSummary } from "./queue.mjs";
+import { advisers, queueTeam, teamPending, advanceTeam, teamView, teamStamp, selectedGoal, contractRule, checkContractReply, waitingFor } from "./team.mjs";
+import {
+  replySuggestions,
+  nextAction,
+  guidanceInstruction,
+} from "./replies.mjs";
+import {
+  draftKey,
+  goalDrafts,
+  questions,
+  openQuestions,
+  holds,
+  heldIntakes,
+  goalStamp,
+  commitment,
+  dependencyWaits,
+  standup,
+  members,
+  needsTick,
+  digest,
+} from "./agile.mjs";
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import { commit } from "./transaction.mjs";
+import { projectView, hash, section, safeRef } from "./project.mjs";
+import {
+  text,
+  roles,
+  parseReply,
+  directorDraft,
+  pmStories,
+  techTasks,
+  goalFiles,
+  taskFiles,
+  regressionReport,
+  guideFiles,
+} from "./round-plan.mjs";
+import {
+  mainPrompt, intakeGuidance, decisionGuidance,
+  directorPrompt,
+  pmPrompt,
+  architectPrompt,
+  buildPrompt,
+  regressionPrompt,
+} from "./prompts.mjs";
+
+const unique = (xs) => [...new Set(xs)];
+const now = () => new Date().toISOString();
+const folder = "wiki/iterations";
+const ref = (n) => folder + "/ITER-" + n + ".json";
+const intakeRef = (n) => "intake/active/ITER-" + n + "-conversation.json";
+const original = Symbol("source");
+const parent = Symbol("parent round");
+const lanes = (r) => Object.values(r.lanes || {});
+function joined(r) {
+  if (!lanes(r).length) return r;
+  const result = { ...r };
+  for (const k of ["tasks", "goals", "selectedCarry"])
+    result[k] = unique([...r[k], ...lanes(r).flatMap((l) => l[k])]);
+  for (const k of ["jobs", "work", "outcomes", "implementation"])
+    result[k] = Object.assign({}, r[k], ...lanes(r).map((l) => l[k]));
+  return result;
+}
+function laneOf(r, id) {
+  const l =
+    /^GOAL-\d{3,}$/.test(id) && Object.hasOwn(r.lanes || {}, id)
+      ? r.lanes[id]
+      : null;
+  if (!l) throw Error("Goal 工作流不存在，请刷新。");
+  l[parent] = r;
+  return l;
+}
+export function automatic(r) {
+  return (
+    !!r && !terminal(r.phase) && (deskNeedsPoll(r) || teamPending(r) || needsTick(r) || lanes(r).some(needsTick))
+  );
+}
+const json = (o) => JSON.stringify(o, null, 2) + "\n";
+const terminal = (p) => ["closed", "rolled"].includes(p);
+function get(src, n) {
+  if (!Number.isSafeInteger(n) || n < 1) throw Error("迭代编号无效");
+  const raw = src.read(ref(n));
+  if (!raw) return null;
+  const r = JSON.parse(raw);
+  if (r.number !== n || r.schema !== "ans-iteration/v2")
+    throw Error("迭代记录不兼容：" + n);
+  r[original] = raw;
+  return r;
+}
+function all(src) {
+  return src
+    .list(folder)
+    .flatMap((p) => {
+      const m = /\/ITER-([1-9]\d*)\.json$/.exec(p);
+      return m ? [get(src, +m[1])] : [];
+    })
+    .sort((a, b) => b.number - a.number);
+}
+function save(src, r, journal, extra = []) {
+  if (r[parent]) r = r[parent];
+  for (const j of Object.values(joined(r).jobs)) {
+    if (Buffer.byteLength(j.prompt, "utf8") <= 160000) continue;
+    const input = "wiki/iterations/inputs/" + j.requestId + ".md",
+      before = src.read(input);
+    if (before !== null && before !== j.prompt)
+      throw Error("派工输入快照发生冲突。");
+    if (before === null)
+      extra.push({ path: input, before: null, after: j.prompt });
+    j.prompt =
+      "请完整读取本项目内的工作单 " +
+      input +
+      "，遵守其中的阶段、授权范围和交付格式。工作单 SHA-256 " +
+      hash(j.prompt);
+  }
+  const after = json(r);
+  commit(
+    src,
+    [...extra, { path: ref(r.number), before: r[original] ?? null, after }],
+    journal,
+  );
+  r[original] = after;
+}
+function conversation(src, n) {
+  return JSON.parse(src.read(intakeRef(n)) || '{"turns":[],"total":0}');
+}
+function intake(src, r) {
+  const ns = unique([
+    r.number,
+    ...r.inherited.map((x) => Number(x.split(":")[1])),
+  ]);
+  const allowed = new Set(r.inherited);
+  return ns.flatMap((n) => {
+    const items = [];
+    let preceding = "";
+    const transcript = conversation(src, n);
+    for (const t of transcript.turns) {
+      const reply =
+        t.messages.filter((m) => m.role === "agent").at(-1)?.text || "";
+      for (const m of t.messages.filter(
+        (m) => m.role === "user" && !m.service && !m.decision,
+      )) {
+        if (n === r.number || allowed.has(m.key))
+          items.push({
+            id: m.key,
+            text: m.text,
+            thread: m.thread,
+            turn: t.turnNumber,
+            ...(t.turnId !== undefined ? { turnId: t.turnId } : {}),
+            source: intakeRef(n),
+            preceding,
+            reply,
+          });
+      }
+      if (reply) preceding = reply;
+    }
+    return [
+      ...items,
+      ...(transcript.decisions || []).filter(
+        (e) => n === r.number || allowed.has(e.id),
+      ),
+    ];
+  });
+}
+const jobsOf = (r) => Object.values(r.jobs);
+function setJob(r, kind, title, prompt, task = "", parent = "", submittedAt = null) {
+  const job = {
+    key: randomUUID(),
+    requestId: randomUUID(),
+    kind,
+    title,
+    prompt,
+    task,
+    parent,
+    status: "queued", thread: "", timingVersion:1, submittedAt, created:now(),
+  };
+  if (kind !== "build") observeReady(job, [], job.created);
+  r.jobs[job.key] = job;
+  return job;
+}
+function phase(r, ...allowed) {
+  if (!allowed.includes(r.phase)) throw Error("当前阶段已变化，请刷新面板。");
+}
+const taskSet = members;
+function fresh(row, src) {
+  return (
+    row?.result === "PASS" &&
+    Object.entries(row.digests || {}).length > 0 &&
+    Object.entries(row.digests).every(
+      ([p, h]) => src.exists(p) && src.digest(p) === h,
+    )
+  );
+}
+function reviewable(row, v, src) {
+  const cards = v.cards.filter((c) => c.goal === row?.id);
+  const proof = row && reviewCoverage(v.goals.find(g=>g.id===row.id)?.coverage,row,src);
+  return (
+    proof?.total > 0 && proof.valid === proof.total && fresh(row, src) &&
+    cards.length > 0 &&
+    cards.every((c) => c.accepted && !c.blockers.length)
+  );
+}
+async function launch(src, r, j, journal, host) {
+  if (j.thread) return;
+  firstAttempt(j,now());
+  j.dispatching = true;
+  save(src, r, journal); // Store the request ID and exact payload before calling the Host.
+  try {
+    j.thread = await host.start(src.root, j, j.parent || undefined);
+    j.status = "running";
+    if (j.timingVersion) j.startedAt ||= now();
+    delete j.error;
+  } catch (e) {
+    j.status = "dispatch-error";
+    j.error = e.message;
+  }
+  delete j.dispatching;
+  save(src, r, journal);
+}
+async function syncMain(src, r, journal, host) {
+  if (!r.main?.thread || r.archived) return conversation(src, r.number);
+  const p = intakeRef(r.number),
+    before = src.read(p),
+    c = conversation(src, r.number);
+  // Re-read the last turn since a running turn can acquire its final response or a steering message.
+  let from = Math.max(1, c.total), total = 0, boundCard = false, rewound = false;
+  const turns = new Map(c.turns.map((t) => [t.turnNumber, t]));
+  const wires = new Map(
+    Object.values(r.sends || {})
+      .filter((s) => s.wire)
+      .map((s) => [s.wire, s.text]),
+  );
+  do {
+    const snap = await host.messages(src.root, r.main.thread, from, from + 49);
+    if (snap.threadId !== r.main.thread || !Array.isArray(snap.turns))
+      throw Error("主会话读取结果不匹配");
+    if (deskMode(r)==="decisions" && bindNativeQuestions(deskState(r),snap.pendingQuestions)) boundCard=true;
+    total = snap.totalTurns;
+    if (!Number.isSafeInteger(total) || total < 0)
+      throw Error("无效主会话轮数。");
+    if (
+      from > 1 &&
+      (total < c.total ||
+        snap.turns.some(
+          (t) =>
+            turns.get(t.turnNumber)?.turnId &&
+            t.turnId &&
+            turns.get(t.turnNumber).turnId !== t.turnId,
+        ))
+    ) {
+      turns.clear();rewound=true;
+      c.total = 0;
+      from = 1;
+      if (total) continue;
+    }
+    for (const t of snap.turns) {
+      const msgs = t.messages.map((m) => {
+        const key="I:" + r.number + ":" + t.turnNumber + ":" + m.id;
+        const prior=turns.get(t.turnNumber)?.messages.find(row=>row.key===key && row.text===m.text);
+        const decision = prior?.decision || classify(r,m,t.turnNumber);
+        return {
+        ...(decision ? {decision} : {}),
+        key,
+        role: m.role,
+        text:
+          m.role === "user" && wires.has(m.text) ? wires.get(m.text) : m.text,
+        thread: r.main.thread,
+        service:
+          m.role === "user" &&
+          ((decision?.kind==="service") || (t.turnNumber === 1 && m.text === r.main.prompt) ||
+            m.text === r.main.guidanceRelay?.text ||
+            (r.relays || []).some((x) => x.text === m.text)),
+      }; });
+      turns.set(t.turnNumber, {
+        turnNumber: t.turnNumber,
+        ...(t.turnId !== undefined ? { turnId: t.turnId } : {}),
+        status: t.status,
+        messages: msgs,
+      });
+    }
+    from += 50;
+  } while (from <= total);
+  c.total = total;
+  c.turns = [...turns.values()]
+    .filter((t) => t.turnNumber <= total)
+    .sort((a, b) => a.turnNumber - b.turnNumber);
+  const after = json(c);
+  const changes = after === before ? [] : [{path:p,before,after}];
+  if (deskMode(r)==="decisions" && r.decisionDeskState?.pending?.length) {
+    const state=deskState(r), old=digest([state.cursor,state.candidates]);
+    const last=c.turns.at(-1);
+    if(rewound) {state.candidates={};state.scannedTurn=0;}
+    state.cursor={thread:r.main.thread,turn:c.total,item:last?.messages.at(-1)?.key || "",turnId:last?.turnId || ""};
+    state.candidates??={};
+    for (const t of c.turns.slice(Math.max(0,(state.scannedTurn||0)-1))) for(const m of t.messages) {
+      const d=m.decision;
+      if(d?.kind==="candidate" && state.pending.some(p=>p.id===d.decisionId && p.version===d.version))
+        state.candidates[d.decisionId]={version:d.version,option:d.option,text:d.answer,sourceId:m.key,turn:t.turnNumber,
+          ...(d.nativeQuestionId?{nativeQuestionId:d.nativeQuestionId,cardObserved:!!d.cardObserved}:{})};
+      if(d?.kind==="withdrawal" && state.candidates[d.decisionId]?.version===d.version) delete state.candidates[d.decisionId];
+    }
+    state.scannedTurn=c.total;
+    if (boundCard || old!==digest([state.cursor,state.candidates])) {save(src,r,journal,changes);return c;}
+  }
+  if (changes.length) commit(src, changes, journal);
+  return c;
+}
+function retroDue(r, v) {
+  return (
+    !!r.followUp &&
+    !r.followUp.result &&
+    ((r.followUp.trigger === "交接" &&
+      (members(joined(r), v).some((c) =>
+        c.handoffs.some(
+          (h) => h.time && Date.parse(h.time) >= Date.parse(r.created),
+        ),
+      ) ||
+        Object.values(joined(r).jobs).some(
+          (j) =>
+            j.kind === "build" &&
+            j.status === "done" &&
+            j.finished >= r.created,
+        ))) ||
+      (r.followUp.trigger === "回归" &&
+        [r, ...lanes(r)].some((l) =>
+          ["built", "test", "review"].includes(l.phase),
+        )) ||
+      (r.followUp.trigger === "Review" &&
+        [r, ...lanes(r)].some((l) => l.phase === "review")))
+  );
+}
+function teamContext(src, r, v, goalKey) {
+  const draft = goalKey ? goalDrafts(r).find(g => g.key === goalKey) : null;
+  if (goalKey && !draft) throw Error("Goal 草案已变化，请重新选择。");
+  const existing = draft?.existingGoal ? v.goals.find(g => g.id === draft.existingGoal) : null;
+  const document = existing ? src.read(existing.ref) : null;
+  if (draft?.existingGoal && (!existing?.approved || !document))
+    throw Error("请先核对结转 Goal 的 ANS 正本和批准记录，再请团队分析。");
+  const approvedContract = existing ? { id: existing.id, ref: existing.ref, markdown: document, sha256: hash(document), rule: contractRule } : null;
+  const records = intake(src, r).filter(i =>
+    !["dismissed", "deferred"].includes(r.decisions[i.id]) &&
+    (!Array.isArray(r.decisions[i.id]) || draft?.intakes.includes(i.id))
+  );
+  // A staged panel entry can precede inherited entries on the next read.
+  const stamp = (entries = records) => digest([
+    draft, r.decisionHistory || [], document,
+    entries.map(i => [i.id, i.text]).sort((a, b) => a[0].localeCompare(b[0])),
+  ]);
+  return { draft, records, stamp, approvedContract, owner: r.manager || existing?.owner || "" };
+}
+function dependencyReasons(r, job, v, shared) {
+  if (job.kind !== "build" || job.status !== "queued") return [];
+  const card = v.cards.find(c => c.id === job.task);
+  if (!card) return ["任务正本不可用"];
+  return unique([...card.blockers, ...dependencyWaits(r,v,card,shared)].map(String));
+}
+function updateBuildReadiness(r,v) {
+  const shared = joined(r[parent] || r), at = now();
+  for (const key of Object.values(r.work)) {
+    const j = r.jobs[key];
+    if (j?.kind === "build" && j.status === "queued") observeReady(j,dependencyReasons(r,j,v,shared),at);
+  }
+}
+function jobRecords(r,v,shared,at) {
+  const active = new Set();
+  if (r.phase === "build") {
+    for (const [task,key] of Object.entries(r.work)) {
+      const card = v.cards.find(c => c.id === task);
+      if (eligibleScope(r,{id:task}) && !card?.accepted && !["accepted","carry"].includes(r.outcomes[card?.goal]))
+        active.add(key);
+    }
+  } else if (r.jobs[r.current]?.kind === r.phase) active.add(r.current);
+  const teamKeys = new Set();
+  if (r.team && !r.team.pending && ["analysis","synthesis"].includes(r.team.phase)) {
+    for (const m of r.team.members) teamKeys.add(m.key);
+    if (r.team.director) teamKeys.add(r.team.director);
+  }
+  return jobsOf(r).map(job => ({
+    job, goal: (job.task && v.cards.find(c => c.id === job.task)?.goal) ||
+      (teamKeys.has(job.key) && r.team.packet.goalKey) || (r.goals.length === 1 ? r.goals[0] : ""),
+    active: !terminal(r.phase) && (active.has(job.key) || teamKeys.has(job.key)),
+    view:timing(job,dependencyReasons(r,job,v,shared),at),
+  }));
+}
+function publicRound(src, r, v, child = false, shared = joined(r), at = Date.parse(r.ended) || Date.now(), closed = terminal(r.phase)) {
+  const records = jobRecords(r,v,shared,at);
+  const allRecords = !child ? records.concat(lanes(r).flatMap(l => jobRecords(l,v,shared,at))) : records;
+  const queue = queueSummary(new Map(allRecords.filter(row => row.active && !closed).map(row => [row.job.key,row])));
+  const entries = child ? [] : intake(src, r),
+    guide = r.regression || [];
+  const suggestions = child
+    ? []
+    : replySuggestions(r, conversation(src, r.number));
+  const promise = r.phase === "plan" && r.plan ? commitment(src, r, v) : null;
+  return {
+    number: r.number,
+    phase: r.phase,
+    main: r.main?.thread || "",
+    mainError: r.main?.error || "",
+    usage: child ? [] : usageRows(r,v.goals), usagePolicy:{reanalysisLimit:r.reanalysisLimit || 0},
+    team:child?null:teamView(r,at), manager:r.manager||"", queue,
+    archived: !!r.archived,
+    from: r.from,
+    goals: r.goals,
+    tasks: joined(r).tasks,
+    intakes: entries.map(({ preceding, reply, ...x }) => ({
+      ...x,
+      decision: r.decisions[x.id] || "open",
+    })),
+    late: entries.filter((x) => !(r.snapshot || []).includes(x.id)).length,
+    director: r.director || null,
+    stories: r.stories || [],
+    plan: r.plan || [],
+    ...(promise ? { commitment: promise } : {}),
+    signedCommitment: r.approvedCommitment || null,
+    planHash: promise?.signature || "",
+    goalHash: r.director ? goalStamp(r, src, v) : "",
+    outcomes: joined(r).outcomes,
+    guide: guide.map((row) => ({
+      ...row,
+      current: fresh(row, src),
+      coverage: reviewCoverage(v.goals.find(g=>g.id===row.id)?.coverage,row,src),
+      canAccept: reviewable(row, v, src),
+    })),
+    jobs: records.map(({job,view}) => ({
+      key:job.key,kind:job.kind,title:job.title,task:job.task,thread:job.thread,status:job.status,...view,
+      ...(job.error !== undefined ? {error:job.error} : {}),
+      ...(job.summary !== undefined ? {summary:job.summary} : {}),
+      ...(job.evidence !== undefined ? {evidence:job.evidence} : {}),
+    })),
+    pendingCarry: !!r.pendingSources?.length,
+    lastError: r.lastError || "",
+    questions: openQuestions(r).map((q) => q.message),
+    ...(child
+      ? {}
+      : {
+          replySuggestions: suggestions,
+          nextAction: nextAction(r, suggestions),
+          issueRows: questions(r),
+          draftRows: goalDrafts(r).map((g) => ({
+            ...g,
+            canonicalCriteria: (
+              v.goals.find((x) => x.id === g.existingGoal)?.criteria || []
+            ).map((id) => ({
+              id,
+              text: section(
+                src.read(v.goals.find((x) => x.id === g.existingGoal).ref),
+                id,
+              ),
+            })),
+            approved: r.approvedDrafts?.[g.key] || "",
+            heldIntakes: heldIntakes(r, g),
+            held: questions(r)
+              .filter((q) => holds(q, g.key))
+              .map((q) => q.id),
+          })),
+          lanes: lanes(r).map((l) => ({
+            ...publicRound(src, l, v, true, shared, at, closed),
+            id: l.goals[0],
+          })),
+          standup: standup(joined(r), v, questions(r), joined(r)),
+          decisionHistory: r.decisionHistory || [],
+          followDue: retroDue(r, v),
+          retroAction: r.retroAction || null,
+          retroHash: digest(r.retroAction || null),
+          followUp: r.followUp || null,
+          followHash: digest(r.followUp || null),
+        }),
+    history: r.history || null,
+    carried: r.carried || [],
+    selectedCarry: r.selectedCarry || [],
+  };
+}
+export function roundView(src, v, which) {
+  const list = all(src),
+    legacy = unique(v.goals.map((g) => g.number).filter(Boolean)).filter(
+      (n) => !list.some((r) => r.number === n),
+    );
+  const choices = [
+    ...list.map((r) => ({ number: r.number, phase: r.phase, legacy: false })),
+    ...legacy.map((number) => ({ number, phase: "历史", legacy: true })),
+  ].sort((a, b) => b.number - a.number);
+  const number = choices.some((c) => c.number === which)
+    ? which
+    : choices[0]?.number;
+  const r = list.find((x) => x.number === number);
+  if(r) {
+    const active=joined(r);
+    const completed=new Set(Object.entries(active.work).filter(([,key])=>active.jobs[key]?.status==="done").map(([id])=>id));
+    directDependencies(v.cards,v.stories,completed,active.implementation);
+    const reports=[...(r.regression||[]),...lanes(r).flatMap(l=>l.regression||[])];
+    for(const report of reports){
+      const goal=v.goals.find(g=>g.id===report.id);
+      if(goal) goal.coverage=reviewCoverage(goal.coverage,report,src);
+    }
+  }
+  const round = r ? publicRound(src,r,v) : null;
+  if (round) round.decisionDesk=deskView(src.root,r,round,v);
+  return {
+    rounds: choices,
+    selectedNumber: number || 0,
+    nextNumber: Math.max(0, ...choices.map((x) => x.number)) + 1,
+    round,
+  };
+}
+function carry(src, prev, v) {
+  const goals = prev
+    ? prev.goals
+    : v.goals
+        .filter(
+          (g) => g.number === Math.max(0, ...v.goals.map((x) => x.number || 0)),
+        )
+        .map((g) => g.id);
+  const tasks = prev
+    ? taskSet(prev, v)
+    : v.cards.filter((c) => goals.includes(c.goal));
+  const complete = (id) => {
+    const cs = tasks.filter((c) => c.goal === id);
+    return (
+      prev?.outcomes[id] === "accepted" ||
+      (!prev && cs.length && cs.every((c) => c.accepted))
+    );
+  };
+  const carryGoals = goals.filter((id) => !complete(id)),
+    carryTasks = tasks
+      .filter((c) => !c.accepted && !complete(c.goal))
+      .map((c) => c.id);
+  const inherited = prev
+    ? intake(src, prev)
+        .filter((i) => {
+          const d = prev.decisions[i.id];
+          return (
+            d !== "dismissed" &&
+            (!Array.isArray(d) || d.some((g) => carryGoals.includes(g)))
+          );
+        })
+        .map((i) => i.id)
+    : [];
+  return { goals: carryGoals, tasks: carryTasks, inherited };
+}
+function normalizeRole(c) {
+  if (roles.includes(c.role)) return c.role;
+  if (/DBA|数据[库]/i.test(c.owner)) return "database_agent";
+  if (/test|测试/i.test(c.owner)) return "test_agent";
+  return "developer_agent";
+}
+function buildJobs(r, v, repairIds, submittedAt = r.buildSubmittedAt || null) {
+  const cards = taskSet(r, v).filter(
+    (c) =>
+      eligibleBuild(r, c) &&
+      !c.accepted &&
+      r.outcomes[c.goal] !== "carry" &&
+      r.outcomes[c.goal] !== "accepted",
+  );
+  for (const c of cards) {
+    if (repairIds && !repairIds.includes(c.id)) continue;
+    if (!repairIds && c.stage === 3 && !c.gaps.length && !r.work[c.id])
+      continue;
+    const previous = r.jobs[r.work[c.id]];
+    if (previous && !repairIds) continue;
+    const spec = r.implementation?.[c.id],
+      role = spec?.role || normalizeRole(c);
+    const job = setJob(
+      r,
+      "build",
+      c.id + " · " + role,
+      buildPrompt({
+        role,
+        approvedSpecification: spec,
+        retroFollowUp:
+          (r[parent] || r).followUp?.trigger === "交接"
+            ? (r[parent] || r).followUp
+            : null,
+        task: c.id,
+        ref: c.ref,
+        story: c.storyRef,
+        acceptance: c.acs,
+        dependencies: c.dependencies,
+        gaps: c.gaps,
+        findings: r.repairs?.[c.id] || "",
+        previousThread: previous?.thread || null,
+      }),
+      c.id,
+      previous?.thread || r.main?.thread,
+      submittedAt,
+    );
+    if(r.buildDecisionReceipt && submittedAt===r.buildSubmittedAt) job.decisionReceipt=r.buildDecisionReceipt;
+    r.work[c.id] = job.key;
+  }
+  updateBuildReadiness(r,v);
+}
+function parseDelivered(src, raw) {
+  const obj = parseReply(raw);
+  const summary = text(obj.summary, "交付说明", 8000);
+  if (obj.outcome !== "delivered") throw Error(summary);
+  if (
+    !Array.isArray(obj.evidence) ||
+    !obj.evidence.length ||
+    obj.evidence.some((p) => !src.exists(safeRef(p)))
+  )
+    throw Error("交付缺少真实文件：" + summary);
+  return { summary, evidence: obj.evidence };
+}
+function eligibleScope(r, c) {
+  return !r.carried?.includes(c.id) || r.selectedCarry?.includes(c.id);
+}
+function eligibleBuild(r, card) {
+  if (!eligibleScope(r, card)) return false;
+  // A later edit to a project can add Tasks to the same Goal. Only signed rows
+  // belong to this build. Old iterations without a saved commitment keep their original scope.
+  const rows = r.approvedCommitment?.rows;
+  return (
+    r.phase !== "build" ||
+    !Array.isArray(rows) ||
+    rows.some((row) => typeof row.include !== "boolean") ||
+    rows.some((row) => row.include && (row.taskId || row.id) === card.id)
+  );
+}
+function activeGoalIds(r, v) {
+  return r.goals.filter(
+    (id) =>
+      !["accepted", "carry"].includes(r.outcomes[id]) &&
+      taskSet(r, v).some((c) => c.goal === id && eligibleScope(r, c)),
+  );
+}
+function snapshot(cards) {
+  return cards.map(
+    ({
+      id,
+      title,
+      stage,
+      goal,
+      priority,
+      owner,
+      blockers,
+      gaps,
+      accepted,
+    }) => ({
+      id,
+      title,
+      stage,
+      goal,
+      priority,
+      owner,
+      blockers,
+      gaps,
+      accepted,
+    }),
+  );
+}
+
+async function catchUp(src, r, journal, host) {
+  for (const n of [...(r.pendingSources || [])]) {
+    const prior = get(src, n);
+    if (!prior) throw Error("找不到结转来源：迭代 " + n);
+    await syncMain(src, prior, journal, host);
+    for (const item of intake(src, prior)) {
+      const d = prior.decisions[item.id];
+      if (
+        d === "dismissed" ||
+        (Array.isArray(d) && !d.some((id) => r.goals.includes(id)))
+      )
+        continue;
+      if (!r.inherited.includes(item.id)) {
+        r.inherited.push(item.id);
+        if (d === "deferred" || Array.isArray(d)) r.decisions[item.id] = d;
+      }
+    }
+    r.pendingSources = r.pendingSources.filter((x) => x !== n);
+    save(src, r, journal);
+  }
+}
+export function roundService(host, extensionDir) {
+  async function execute(src, v, p, journal, submittedAt, decision) {
+    const actionJob = (round,kind,title,prompt,task = "",parent = "") => {
+      const job=setJob(round,kind,title,prompt,task,parent,submittedAt);
+      if (decision) job.decisionReceipt=decision.id;
+      return job;
+    };
+    if (p.expectedRoot !== src.root)
+      throw Error("项目已切换，请重新打开操作。");
+    const number = p.number;
+    if (!Number.isSafeInteger(number) || number < 1) throw Error("无效迭代");
+    const allRounds = all(src);
+    let r = get(src, number);
+    const saveR = (files = []) => save(src,r,journal,files);
+    const saveDecision = (files = []) => {
+      if (decision && !decision.saved) {
+        const root=r[parent] || r, state=deskState(root);
+        const resultGoal = decision.kind==="goal" && decision.option!=="__custom" ? root.team?.selected?.goal : null;
+        const {saved,...record}=decision;
+        state.receipts??=[];
+        state.receipts.push({...record,resultGoal:resultGoal||null});
+        state.pending=(state.pending||[]).filter(x=>x.id!==decision.decisionId || x.version!==decision.version);
+        decision.saved=true;
+        if (decision.kind==="build" && decision.option==="start") r.buildDecisionReceipt=decision.id;
+      }
+      saveR(files);
+    };
+    const readMain = () => syncMain(src, r, journal, host);
+    if (p.op === "open") {
+      if (r) return { number };
+      const max = Math.max(
+        v.nextNumber - 1,
+        0,
+        ...allRounds.map((x) => x.number),
+      );
+      if (number !== max + 1) throw Error("迭代编号已变化，请刷新。");
+      const prev = allRounds[0];
+
+      const c = carry(src, prev ? joined(prev) : null, v),
+        extra = [];
+      r = {
+        schema: "ans-iteration/v2", decisionDeskState:{mode:"decisions",pending:[],receipts:[],deliveries:{},candidates:{}},
+        manager:prev?.manager||"", reanalysisLimit:prev?.reanalysisLimit || 0,
+        number,
+        created: now(),
+        from: max || null,
+        phase: "intake",
+        ...c,
+        carried: [...c.tasks],
+        selectedCarry: [],
+        pendingSources: unique([
+          ...(prev?.pendingSources || []),
+          ...(prev?.main?.thread && !prev.archived ? [prev.number] : []),
+        ]),
+        decisions: {},
+        work: {},
+        jobs: {},
+        outcomes: {},
+        relays: [],
+      };
+      if (prev?.retroAction)
+        r.followUp = { ...prev.retroAction, from: prev.number, result: null };
+      else if (prev?.followUp && !prev.followUp.result)
+        r.followUp = { ...prev.followUp };
+      if (prev) {
+        const prior = joined(prev);
+        for (const id of c.tasks) {
+          const j = prior.jobs[prior.work[id]];
+          if (j) {
+            r.jobs[j.key] = { ...j };
+            r.work[id] = j.key;
+          }
+        }
+        for (const id of c.inherited) {
+          const old = prev.decisions[id];
+          if (old === "deferred") r.decisions[id] = "deferred";
+          else if (Array.isArray(old))
+            r.decisions[id] = old.filter((g) => c.goals.includes(g));
+        }
+        if (!terminal(prev.phase)) {
+          prev.history = snapshot(taskSet(joined(prev), v));
+          prev.phase = "rolled";
+          prev.ended = now();
+          extra.push({
+            path: ref(prev.number),
+            before: prev[original],
+            after: json(prev),
+          });
+        }
+      }
+      saveR(extra);
+      return { number };
+    }
+    if (!r) throw Error("请先开启本轮迭代。");
+    if (p.op === "setUsagePolicy") {
+      if (terminal(r.phase) || p.lane || !Number.isSafeInteger(p.reanalysisLimit) || p.reanalysisLimit < 0 || p.reanalysisLimit > 50)
+        throw Error("请在当前迭代设置 0 至 50 之间的分析版本数。");
+      r.reanalysisLimit = p.reanalysisLimit;
+      saveR();
+      return {number};
+    }
+    if (p.op === "measureUsage") {
+      if (p.lane) throw Error("请从本轮用量读取会话计量。");
+      const ids=[...new Set([r.main?.thread,...[r,...lanes(r)].flatMap(l=>Object.values(l.jobs).map(j=>j.thread))].filter(Boolean))];
+      const fresh=await readMeters(src.root,ids);
+      if (Object.keys(fresh).length) {
+        r.measuredUsage={...r.measuredUsage,...fresh};
+        saveR();
+      }
+      return {number,measured:Object.keys(fresh).length,runs:ids.length};
+    }
+    const rootRound = r;
+    if (p.lane) {
+      if (terminal(r.phase)) throw Error("历史迭代只读。");
+      if (
+        ![
+          "carrySelection",
+          "revise",
+          "build",
+          "test",
+          "review",
+          "retry",
+          "refineCarry",
+        ].includes(p.op)
+      )
+        throw Error("该操作属于迭代，而非单个 Goal");
+      r = laneOf(r, p.lane);
+    } else if (
+      lanes(r).length &&
+      [
+        "approveGoals",
+        "build",
+        "test",
+        "review",
+        "revise",
+        "carrySelection",
+      ].includes(p.op)
+    )
+      throw Error("请选择具体 Goal 后操作。");
+    async function ensureMain() {
+      if (!r.main && !terminal(r.phase)) {
+        r.main = {
+          requestId: randomUUID(),
+          title: "迭代 " + number + " · 主会话",
+          prompt:
+            mainPrompt + (deskMode(r)==="decisions" ? decisionGuidance : intakeGuidance) + guidanceInstruction(extensionDir, src.root, number),
+          guidanceVersion: 1,
+        };
+        saveR();
+      }
+      if (r.main && !r.main.thread && !terminal(r.phase)) {
+        try {
+          r.main.thread = await host.start(src.root, r.main);
+          delete r.main.error;
+          saveR();
+        } catch (e) {
+          r.main.error = e.message;
+          saveR();
+          throw e;
+        }
+      }
+    }
+    if (p.op === "enableDecisions") {
+      if (terminal(r.phase)) throw Error("历史迭代不能切换会话模式。");
+      deskState(r).mode="decisions";
+      await ensureMain(); saveR(); return {number};
+    }
+    if (p.op === "chat") {
+      await ensureMain();
+      const c = r.archived ? conversation(src, number) : await readMain();
+      return {
+        thread: r.main?.thread || "",
+        archived: !!r.archived,
+        total: c.total,
+        nextAction: nextAction(r, replySuggestions(r, c)),
+        guidanceBound: r.main?.guidanceVersion === 1,
+        panelDecisions: c.decisions || [],
+        decisionDesk:deskView(src.root,r,publicRound(src,r,v),v),
+        turns: c.turns.slice(-100),
+      };
+    }
+    if (p.op === "sync") {
+      await catchUp(src, r, journal, host);
+      await readMain();
+      return { number };
+    }
+    if (p.op === "archive") {
+      phase(r, "closed", "rolled");
+      if (r.archived) return { number };
+      if (!r.main?.thread) throw Error("本轮没有主会话可归档。");
+      if (!r.archivePending) {
+        const c = await readMain();
+        if (c.turns.at(-1)?.status === "running")
+          throw Error("主会话仍在回复，请稍后归档。");
+        r.archivePending = true;
+        saveR();
+      }
+      await host.archive(src.root, r.main.thread);
+      r.archived = now();
+      delete r.archivePending;
+      saveR();
+      return { number };
+    }
+    if (terminal(r.phase)) throw Error("历史迭代只读。");
+    if (p.op === "nativeGuidance") {
+      if (!r.main?.thread) throw Error("先进入本轮主会话。");
+      if (r.main.guidanceVersion === 1) return { number };
+      const c = await readMain(),
+        prior = r.main.guidanceRelay;
+      if (
+        prior &&
+        c.turns.some((t) =>
+          t.messages.some((m) => m.role === "user" && m.text === prior.text),
+        )
+      ) {
+        r.main.guidanceVersion = 1;
+        saveR();
+        return { number };
+      }
+      if (prior?.state === "sending")
+        throw Error("实时状态说明正在核对，请稍后重试。");
+      if (c.turns.at(-1)?.status === "running")
+        throw Error("主会话正在回复，请稍后连接。");
+      const relay = {
+        state: "sending",
+        text:
+          "连接本轮面板的实时状态查询。" +
+          guidanceInstruction(extensionDir, src.root, number),
+      };
+      r.main.guidanceRelay = relay;
+      saveR();
+      try {
+        await host.send(src.root, r.main.thread, relay.text);
+      } catch (err) {
+        if (/THREAD_BUSY/.test(err.message)) {
+          delete r.main.guidanceRelay;
+          saveR();
+        }
+        throw err;
+      }
+      relay.state = "sent";
+      r.main.guidanceVersion = 1;
+      saveR();
+      return { number };
+    }
+    const team = r.team;
+    const selectingTeamOption = p.op === "teamPick";
+    if (team && ["analysis", "synthesis", "choice"].includes(team.phase) &&
+        (["plan", "approveGoals"].includes(p.op) ||
+          (p.op === "approveOne" && p.goalKey === team.packet.goalKey))) {
+      throw Error("这个 Goal 正在进行团队分析，请在团队方案中确认方向。");
+    }
+    if (["teamRequest", "teamRevise", "teamRetry", "teamPick"].includes(p.op)) {
+      phase(r, "intake", "clarify", "goals", "plan");
+      if (p.op === "teamRetry") {
+        const job = r.jobs[p.key];
+        const member = team?.members.find(m => m.key === p.key);
+        if (!team || team.pending || !["analysis", "synthesis"].includes(team.phase) ||
+          !job || (!member && team.director !== p.key) || !["error", "dispatch-error"].includes(job.status))
+          throw Error("没有可重试的本版运行。");
+        job.retryCount = (job.retryCount || 0) + 1;
+        if (job.status === "dispatch-error" || job.readFailures) {
+          job.status = job.thread ? "running" : "queued";
+          delete job.readFailures;
+          delete job.error;
+        } else {
+          const retry = actionJob(r, job.kind, job.title, job.prompt + "\n请纠正上次错误：" + job.error, "", job.thread);
+          if (member) member.key = retry.key;
+          else team.director = retry.key;
+        }
+        saveR();
+        return { number };
+      }
+      if (p.op === "teamRequest" || p.op === "teamRevise") {
+        const token = text(p.token, "提交编号", 100);
+        const receipt = "T:" + token;
+        const intakeId = p.intakeId === undefined ? "" : text(p.intakeId, "已有 Intake 编号", 600);
+        if (intakeId && (p.op !== "teamRequest" || p.text || p.goalKey || p.chatToken || p.hash || p.option || p.reanalyze || p.replace))
+          throw Error("请从已同步的 Intake 直接发起团队分析。");
+        const requestKey = digest([p.op, p.goalKey || "", p.option || "", p.text || "", p.chatToken || "", p.hash || "", !!p.replace, !!p.reanalyze,
+          ...(intakeId ? [intakeId] : [])]);
+        if (Object.hasOwn(r.teamReceipts || {}, receipt)) {
+          if (r.teamReceipts[receipt] !== requestKey) throw Error("重复编号对应不同的诉求。");
+          return { number };
+        }
+        const busy = team && ["analysis", "synthesis"].includes(team.phase);
+        const revise = p.op === "teamRevise";
+        const refresh = p.op === "teamRequest" && p.reanalyze === true;
+        if (refresh && (!team || team.phase !== "choice" || team.pending || p.hash !== teamStamp(team) || p.text || p.goalKey || p.chatToken))
+          throw Error("当前方案版本已变化，请刷新后重算。");
+        const continueChoice = team?.phase === "choice" &&
+          (p.chatToken || (p.goalKey && p.goalKey === team.packet.goalKey));
+        if (busy && p.goalKey && p.goalKey !== team.packet.goalKey) throw Error("该迭代正在分析另一个 Goal。");
+        if (revise && (!team || team.phase !== "choice" || team.pending || p.hash !== teamStamp(team)))
+          throw Error("方案已变化，请刷新再补充。");
+        let sourceGoal = "";
+        if (intakeId) {
+          if ((r.decisions[intakeId] || "open") !== "open" || !intake(src, r).some(i => i.id === intakeId))
+            throw Error("这条 Intake 已不在本轮开放诉求中，请刷新。");
+          if (busy || team?.phase === "choice") {
+            if ((team.pending || team.packet).sources.includes(intakeId)) return { number };
+            throw Error("团队正在处理另一条诉求。请先选定当前方案，或从当前方案下补充意见。");
+          }
+          const drafts = goalDrafts(r).filter(g => g.intakes.includes(intakeId) && !r.approvedDrafts?.[g.key]);
+          if (drafts.length > 1) throw Error("此诉求关联多个 Goal，请从对应 Goal 发起团队分析。");
+          sourceGoal = drafts[0]?.key || "";
+        }
+        const continuation = refresh || revise || busy || continueChoice;
+        const goalKey = continuation ? team.packet.goalKey : p.goalKey || sourceGoal;
+        const supplied = p.text ? text(p.text, "补充或诉求", 5000) : "";
+        if (!intakeId && !refresh && !supplied && (!goalKey || revise)) throw Error("请填写本次诉求或补充意见。");
+        if (team?.phase === "choice" && !continuation && !p.replace && goalKey !== team.packet.goalKey)
+          throw Error("请先处理当前方案，或明确重新分析。");
+        const roster = advisers(src);
+        if (!roster.length) throw Error("当前项目没有启用分析岗位。");
+        if (goalKey && !goalDrafts(r).some(g => g.key === goalKey && !r.approvedDrafts?.[goalKey]))
+          throw Error("此目标已变化或已经交付拆分。");
+        await ensureMain();
+        await catchUp(src, r, journal, host);
+        await readMain();
+        const { draft, records, owner, stamp, approvedContract } = teamContext(src, r, v, goalKey);
+        if (draft && r.lanes?.[draft.existingGoal]) throw Error("此目标已经交付拆分。");
+        if (!refresh && team && goalKey && goalKey === team.packet.goalKey && !supplied &&
+            (busy || (team.phase === "choice" && team.contextStamp === stamp()))) return { number };
+        const existing = intakeId ? records.find(i => i.id === intakeId) : null;
+        if (intakeId && !existing) throw Error("这条已有 Intake 的来源已变化，请刷新。");
+        const original = existing?.text || supplied || draft?.outcome || team.packet.request;
+        const fromChat = p.chatToken ? r.sends?.[p.chatToken] : null;
+        const utterance = existing || (fromChat && records.find(i => i.thread === r.main.thread && i.turn > fromChat.after && i.text === supplied));
+        if (p.chatToken && !utterance) throw Error("主会话发言尚未同步，可重试本次提交。");
+        const base = revise && p.option ? team.result.options.find(o => o.id === p.option) : null;
+        if (revise && p.option && !base) throw Error("原方案编号不存在。");
+
+        const file = intakeRef(number), before = src.read(file);
+        const transcript = conversation(src, number);
+        const source = utterance?.id || (supplied ? "I:" + number + ":team:" + randomUUID() : "");
+        const allRecords = [...records];
+        let transcriptChange = [];
+        if (source && !utterance) {
+          const entry = { id: source, text: supplied, kind: "request", thread: r.main.thread, turn: 0, source: file, at: now(), by: "项目管理者" };
+          (transcript.decisions ??= []).push(entry);
+          allRecords.push(entry);
+          transcriptChange = [{ path: file, before, after: json(transcript) }];
+        }
+        const prior = continuation ? team.pending || team.packet : null;
+        const decisions = (r.decisionHistory || []).filter(d => !draft || d.goals?.includes(goalKey));
+        const sources = unique([...(draft?.intakes || []), ...decisions.filter(d => draft && d.answerRef).map(d => d.answerRef),
+          ...(prior?.sources || []), ...(source ? [source] : [])]);
+        const relevant = draft ? allRecords.filter(i => sources.includes(i.id)) : allRecords;
+        const packet = {
+          goalKey, owner, submittedAt, ...(decision?{decisionReceipt:decision.id}:{}),request: prior?.request || original, originalDraft: draft, decisions,
+          ...(approvedContract ? { approvedContract } : {}),
+          feedback: [prior?.feedback, prior && supplied].filter(Boolean).join("\n"),
+          base: revise ? base : prior?.base || null,
+          sources, intakes: relevant.map(i => ({ id: i.id, text: i.text })),
+          previous: (refresh || revise || continueChoice) ? team.result : prior?.previous || null,
+        };
+        const priorAnalyses = analysisCount(r,packet);
+        const limit = r.reanalysisLimit || 0;
+        if (limit && priorAnalyses >= limit) {
+          const hash = digest([number, goalKey, priorAnalyses, limit, token, requestKey, teamStamp(team)]);
+          if (p.usageConfirmation !== hash) return {number,analysisConfirmation:{hash,priorAnalyses,limit,token,chatToken:p.chatToken || ""}};
+        }
+        if (busy) {
+          team.pending = packet;
+          team.pendingRoles = roster;
+          team.pendingStamp = stamp(allRecords);
+        } else queueTeam(r, packet, roster, setJob, stamp(allRecords));
+        (r.teamReceipts ??= {})[receipt] = requestKey;
+        saveDecision(transcriptChange);
+        return { number };
+      }
+      const lastChoice = [team, ...(r.teamHistory || []).slice().reverse()].find(t =>
+        t?.phase === "adopted" && t.selected?.hash === p.hash);
+      if (lastChoice) {
+        if (lastChoice.selected.option !== p.option || (p.owner && lastChoice.selected.by !== p.owner.trim()))
+          throw Error("此版本已经采用其他选择，请刷新。");
+        return { number, goal: lastChoice.selected.goal };
+      }
+      if (!team || team.pending || team.phase !== "choice" || p.hash !== teamStamp(team))
+        throw Error("方案已变化，请重新核对。");
+      await readMain();
+      if (team.contextStamp !== teamContext(src, r, v, team.packet.goalKey).stamp())
+        throw Error("原始诉求已变化，请重新分析后再确认。");
+      const opt = team.result.options.find(o => o.id === p.option);
+      if (!opt) throw Error("请选择团队给出的方案。");
+      const old = team.packet.originalDraft;
+      if (old?.existingGoal && !team.packet.approvedContract) throw Error("请根据最新的已批准 Goal 正本重新分析，再选定本轮实施方案。");
+      if (old && (r.approvedDrafts?.[old.key] || questions(r).some(q => holds(q,old.key)) || heldIntakes(r,old).length))
+        throw Error("请先处理这个 Goal 待澄清或暂缓的问题。");
+      const g = selectedGoal(team.packet, team.result, opt, old?.key || "TEAM-" + team.revision);
+      r.director ??= { goals: [], questions: [], deferred: [] };
+      const idx = goalDrafts(r).findIndex(x => x.key === g.key);
+      if (idx < 0) r.director.goals.push(g);
+      else r.director.goals[idx] = g;
+      r.phase = openQuestions(r).length ? "clarify" : "goals";
+      const owner = text(p.owner || team.packet.owner || r.manager || "本轮项目管理者", "负责人", 100);
+      r.manager = owner;
+      team.selected = { option: opt.id, title: opt.title, by: owner, at: now(), revision: team.revision, hash: p.hash, feedback: team.packet.feedback || "" };
+      team.phase = "adopted";
+      p = { ...p, op: "approveOne", goalKey: g.key, owner,
+        reason: "在面板选定第 " + team.revision + " 版「" + opt.title + "」，选择记录 " + team.id + " / " + p.hash.slice(0, 12),
+        hash: goalStamp(r, src, v) };
+    }
+    if (p.op === "say") {
+      if (!r.main?.thread) throw Error("先进入本轮主会话。");
+      const msg = text(p.text, "发言", 60000),
+        token = text(p.token, "消息编号", 100);
+      const c = await readMain();
+      r.sends ??= {};
+      const sent = r.sends[token];
+      if (sent) {
+        if (sent.text !== msg) throw Error("消息编号冲突");
+        if (
+          sent.done ||
+          c.turns.some(
+            (t) =>
+              t.turnNumber > sent.after &&
+              t.messages.some((m) => m.role === "user" && m.text === msg),
+          )
+        )
+          return { number };
+        throw Error("上次发送结果待核对，请刷新主会话后检查原消息。");
+      }
+      if (c.turns.at(-1)?.status === "running")
+        throw Error("主会话正在回复，请稍后发送。");
+      const wire =
+        r.main.guidanceVersion === 1
+          ? msg
+          : guidanceInstruction(extensionDir, src.root, number) +
+            "\n以下是用户的原话：\n" +
+            msg;
+      r.sends[token] = {
+        text: msg,
+        after: c.total,
+        ...(wire !== msg ? { wire } : {}),
+      };
+      saveR();
+      try {
+        await host.send(src.root, r.main.thread, wire);
+      } catch (e) {
+        if (/THREAD_BUSY/.test(e.message)) {
+          delete r.sends[token];
+          saveR();
+        }
+        throw e;
+      }
+      r.sends[token].done = true;
+      r.main.guidanceVersion = 1;
+      saveR();
+      await readMain();
+      return { number };
+    }
+    let proposalRequest = "";
+    if (p.op === "applyReply") {
+      proposalRequest = digest([
+        p.token,
+        p.question,
+        p.mode || "answer",
+        p.edits || null,
+      ]);
+      const recorded = r.questionDecisions?.[p.question];
+      if (recorded?.proposalRequest === proposalRequest)
+        return {
+          number,
+          nextAction: nextAction(
+            r,
+            replySuggestions(r, conversation(src, r.number)),
+          ),
+        };
+      phase(r, "clarify", "goals");
+      if (p.hash !== goalStamp(r, src, v))
+        throw Error("Goal 或问题已变化，请重新核对。");
+      const c = await readMain(),
+        suggestion = replySuggestions(r, c).find((x) => x.id === p.question);
+      if (!suggestion || p.token !== suggestion.token)
+        throw Error("会话答复已变化，请重新核对。");
+      const edits = p.edits;
+      if (
+        suggestion.mode !== "ready" &&
+        (!edits?.source || !edits.goals?.length)
+      )
+        throw Error("请先调整并核对答复和目标。");
+      const source = edits?.source || suggestion.source,
+        targets = edits?.goals || suggestion.goals;
+      if (!suggestion.evidence.some((a) => a.id === source)) {
+        const original = intake(src, r).find(
+          (i) =>
+            i.id === source &&
+            i.thread === r.main?.thread &&
+            i.turn >= suggestion.evidence[0].turn,
+        );
+        if (
+          !edits ||
+          !original ||
+          original.text !== edits.sourceText ||
+          original.text.length > 2000 ||
+          Array.isArray(r.decisions[source]) ||
+          ["deferred", "dismissed"].includes(r.decisions[source])
+        )
+          throw Error("所选主会话原话已变化，请重新核对。");
+      }
+      if (!["answer", "defer"].includes(p.mode || "answer"))
+        throw Error("无效的候选决定。");
+      const question = questions(r).find((q) => q.id === p.question);
+      p = {
+        ...p,
+        op: "question",
+        action: p.mode || "answer",
+        by: "面板用户",
+        sourceAnswer: source,
+        boundGoals: targets,
+        boundIntakes: unique([
+          ...(question.intakes.length ? question.intakes : suggestion.intakes),
+          source,
+        ]),
+        criteria: edits?.criteria || suggestion.criteria,
+        reason: edits?.reason || "用户选择暂缓本项口径",
+      };
+    }
+    if (p.op === "question") {
+      phase(r, "clarify", "goals", "intake");
+      if (!r.director || p.hash !== goalStamp(r, src, v))
+        throw Error("澄清范围或 Goal 草案已变化，请刷新。");
+      const q = questions(r).find((q) => q.id === p.question);
+      if (!q || q.status === "answered") throw Error("该问题已处理或不存在。");
+      const by = text(p.by, "记录人", 100),
+        drafts = goalDrafts(r),
+        known = new Set(intake(src, r).map((i) => i.id));
+      const targets = proposalRequest
+          ? p.boundGoals
+          : p.action === "scope"
+            ? p.goals
+            : q.goals,
+        sources = proposalRequest
+          ? p.boundIntakes
+          : p.action === "scope"
+            ? p.intakes
+            : q.intakes;
+      if (proposalRequest && !Array.isArray(targets))
+        throw Error("请选择候选 Goal。");
+      if (
+        proposalRequest &&
+        q.goals.length &&
+        (targets.length !== q.goals.length ||
+          targets.some((k) => !q.goals.includes(k)))
+      )
+        throw Error("候选目标超出已确认的问题范围。");
+      if (
+        !Array.isArray(targets) ||
+        !targets.length ||
+        targets.some(
+          (key) =>
+            !drafts.some((g) => g.key === key) ||
+            r.approvedDrafts?.[key] ||
+            r.lanes?.[drafts.find((g) => g.key === key)?.existingGoal],
+        ) ||
+        new Set(targets).size !== targets.length
+      )
+        throw Error("请选择尚未批准的受影响 Goal。");
+      if (
+        !Array.isArray(sources) ||
+        sources.some((i) => !known.has(i)) ||
+        (!sources.length &&
+          targets.some(
+            (key) => !drafts.find((g) => g.key === key).existingGoal,
+          ))
+      )
+        throw Error("请关联有效来源 Intake。");
+      const at = now(),
+        saved = {
+          ...q,
+          goals: targets,
+          intakes: sources,
+          at,
+          by,
+          ...(proposalRequest
+            ? { proposalRequest, criterion: q.criterion || q.message }
+            : {}),
+        };
+      if (!proposalRequest) delete saved.proposalRequest;
+      const files = [];
+      let event = {
+        id: q.id,
+        question: q.message,
+        goals: targets,
+        intakes: sources,
+        at,
+        by,
+        action: p.action,
+      };
+      if (p.action === "scope") {
+        if (q.status === "deferred") throw Error("暂缓问题请通过回答恢复。");
+        saved.criterion = text(p.criterion, "受影响验收条件");
+        saved.status = "open";
+        event.criterion = saved.criterion;
+      } else if (p.action === "defer") {
+        saved.status = "deferred";
+        saved.reason = text(p.reason, "暂缓原因");
+        event.reason = saved.reason;
+        saved.pausedIntakes = [];
+        for (const id of sources) {
+          if (
+            !["deferred", "dismissed"].includes(r.decisions[id]) &&
+            !Array.isArray(r.decisions[id]) &&
+            !drafts.some(
+              (g) => !targets.includes(g.key) && g.intakes.includes(id),
+            )
+          ) {
+            r.decisions[id] = "deferred";
+            saved.pausedIntakes.push(id);
+          }
+        }
+      } else if (p.action === "answer") {
+        const sourceAnswer = p.sourceAnswer
+          ? intake(src, r).find((i) => i.id === p.sourceAnswer)
+          : null;
+        if (p.sourceAnswer && !sourceAnswer)
+          throw Error("未找到该主会话 Intake。");
+        const answer = text(
+          sourceAnswer ? sourceAnswer.text : p.answer,
+          "用户答复",
+          2000,
+        );
+        const updates = p.criteria;
+        if (
+          !Array.isArray(updates) ||
+          updates.length !== targets.length ||
+          targets.some((key) => !updates.find((x) => x.goal === key))
+        )
+          throw Error("请逐项核对受影响的验收条件。");
+        const answerId =
+          sourceAnswer?.id || "I:" + number + ":decision:" + randomUUID();
+        const refPath = intakeRef(number),
+          before = src.read(refPath),
+          transcript = conversation(src, number);
+        const changes = [];
+        for (const entry of updates) {
+          const idx = drafts.findIndex((g) => g.key === entry.goal),
+            g = r.director.goals[idx],
+            after = text(entry.after, "确认后的验收条件");
+          if (
+            g.existingGoal &&
+            after !==
+              (v.goals.find((x) => x.id === g.existingGoal)?.success ||
+                g.success)
+          )
+            throw Error(
+              "已有 Goal 的验收条件变更请先走 ANS 变更批准，再引用正本。",
+            );
+          const change = { goal: entry.goal, before: g.success, after };
+          changes.push(change);
+          g.success = after;
+          g.intakes = unique([...g.intakes, ...sources, answerId]);
+          (g.clarifications ??= []).push({
+            id: q.id,
+            question: q.message,
+            answer,
+            ref: answerId,
+            ...change,
+          });
+        }
+        if (!sourceAnswer)
+          (transcript.decisions ??= []).push({
+            id: answerId,
+            text: answer,
+            source: refPath,
+            thread: r.main?.thread || "",
+            turn: 0,
+            by,
+            at,
+            question: q.id,
+          });
+        if (!sourceAnswer)
+          files.push({ path: refPath, before, after: json(transcript) });
+        r.snapshot = unique([...(r.snapshot || []), answerId]);
+        saved.status = "answered";
+        saved.answer = answer;
+        saved.answerRef = answerId;
+        event = { ...event, answer, answerRef: answerId, changes };
+        for (const id of q.pausedIntakes || [])
+          if (
+            r.decisions[id] === "deferred" &&
+            !questions(r).some(
+              (other) =>
+                other.id !== q.id &&
+                other.status === "deferred" &&
+                other.intakes.includes(id),
+            )
+          )
+            r.decisions[id] = "open";
+      } else throw Error("未知澄清操作");
+      (r.questionDecisions ??= {})[q.id] = saved;
+      (r.decisionHistory ??= []).push(event);
+      r.phase = openQuestions(r).length ? "clarify" : "goals";
+      saveDecision(files);
+      return {
+        number,
+        nextAction: nextAction(
+          r,
+          replySuggestions(r, conversation(src, number)),
+        ),
+      };
+    }
+    if (p.op === "approveOne") {
+      phase(r, "goals", "clarify");
+      if (p.hash !== goalStamp(r, src, v))
+        throw Error("Goal 草案已变化，请重新核对。");
+      const g = goalDrafts(r).find((g) => g.key === p.goalKey);
+      if (
+        !g ||
+        r.approvedDrafts?.[g.key] ||
+        heldIntakes(r, g).length ||
+        questions(r).some((q) => holds(q, g.key))
+      )
+        throw Error("此 Goal 尚有待澄清或暂缓的问题，或已确认。");
+      const owner = text(p.owner, "Goal Owner", 100),
+        reason = text(p.reason, "确认依据");
+      if (
+        g.existingGoal &&
+        !v.goals.find((x) => x.id === g.existingGoal)?.approved
+      )
+        throw Error("请先在 ANS 正本中确认此结转 Goal 的批准记录。");
+      const pack = goalFiles(
+        src,
+        { ...r, director: { goals: [g] } },
+        owner,
+        "迭代 " + number + " 单 Goal 确认：" + reason,
+      );
+      const id = pack.ids[0];
+      if (selectingTeamOption) team.selected.goal = id;
+      if (r.lanes?.[id]) throw Error("此 Goal 已有独立进度。");
+      const carried = (r.carried || []).filter((t) =>
+        v.cards.some((c) => c.id === t && c.goal === id),
+      );
+      const iterationPlan = selectingTeamOption && team.packet.approvedContract ? {
+        approvedContract: team.packet.approvedContract,
+        choice: team.result.options.find(option => option.id === team.selected.option),
+        revision: team.revision,
+      } : null;
+      const lane = {
+        number,
+        from: r.from ?? null,
+        phase: "plan",
+        goals: [id],
+        newGoals: [id],
+        tasks: carried,
+        carried,
+        selectedCarry: (r.selectedCarry || []).filter((t) =>
+          carried.includes(t),
+        ),
+        inherited: [],
+        decisions: {},
+        jobs: {},
+        work: {},
+        outcomes: {},
+        relays: [],
+        plan: [],
+        stories: [],
+        main: r.main?.thread ? { thread: r.main.thread } : null,
+        approvedGoal: { by: owner, at: now(), ref: reason, source: g, ...(iterationPlan ? { iterationPlan } : {}) },
+      };
+      for (const t of carried)
+        if (r.work[t] && r.jobs[r.work[t]]) {
+          lane.work[t] = r.work[t];
+          lane.jobs[r.work[t]] = r.jobs[r.work[t]];
+        }
+      if (selectingTeamOption || !g.existingGoal || g.intakes.length || !carried.length) {
+        const job = actionJob(
+          lane,
+          "pm",
+          id + " · 产品经理",
+          (iterationPlan ? contractRule + "\n" : "") + pmPrompt([{ id, goal: g, ...(iterationPlan ? { iterationPlan } : {}) }]),
+          "",
+          r.main?.thread,
+        );
+        lane.current = job.key;
+        lane.phase = "pm";
+      }
+      (r.lanes ??= {})[id] = lane;
+      (r.approvedDrafts ??= {})[g.key] = id;
+      r.goals = unique([...r.goals, id]);
+      for (const i of g.intakes)
+        r.decisions[i] = unique([
+          ...(Array.isArray(r.decisions[i]) ? r.decisions[i] : []),
+          id,
+        ]);
+      saveDecision(pack.changes);
+      return { number, goal: id };
+    }
+    if (p.op === "refineCarry") {
+      phase(r, "plan");
+      if (!p.lane || r.plan?.length) throw Error("请选择尚未细化的结转 Goal。");
+      const job = actionJob(
+        r,
+        "pm",
+        p.lane + " · 产品经理",
+        pmPrompt([{ id: p.lane, goal: r.approvedGoal.source }]),
+        "",
+        r.main?.thread,
+      );
+      r.current = job.key;
+      r.phase = "pm";
+      saveR();
+      return { number };
+    }
+    if (p.op === "retroAction") {
+      if (p.hash !== digest(r.retroAction || null))
+        throw Error("Retro 已被更新，请重新核对。");
+      if (!["交接", "回归", "Review"].includes(p.trigger))
+        throw Error("请选择验证时机。");
+      r.retroAction = {
+        action: text(p.action, "一条改进"),
+        owner: text(p.owner, "负责人", 100),
+        trigger: p.trigger,
+        check: text(p.check, "检查方法"),
+      };
+      saveR();
+      return { number };
+    }
+    if (p.op === "verifyRetro") {
+      const f = r.followUp;
+      if (!f || f.result || p.hash !== digest(f))
+        throw Error("本轮跟进记录已变化。");
+      if (!retroDue(r, v)) throw Error("尚未到约定的验证时机。");
+      if (!["applied", "missed"].includes(p.result))
+        throw Error("请选择实际结果。");
+      const observation = text(p.observation, "实际观察"),
+        by = text(p.by, "记录人", 100),
+        ref = p.evidence ? safeRef(p.evidence) : "";
+      if ((p.result === "applied" && !ref) || (ref && !src.exists(ref)))
+        throw Error("已落实需要可回查的项目内证据文件。");
+      f.result = {
+        value: p.result,
+        observation,
+        by,
+        at: now(),
+        evidence: ref,
+        ...(ref ? { digest: src.digest(ref) } : {}),
+      };
+      saveR();
+      return { number };
+    }
+    if (p.op === "disposition") {
+      if (
+        !intake(src, r).some((i) => i.id === p.id) ||
+        !["open", "deferred", "dismissed"].includes(p.value)
+      )
+        throw Error("无效 Intake 决定。");
+      if (
+        (r.snapshot || []).includes(p.id) &&
+        !["clarify", "intake", "goals"].includes(r.phase)
+      )
+        throw Error("此 Intake 已进入规划快照。");
+      if (Array.isArray(r.decisions[p.id]))
+        throw Error("该 Intake 已关联获批 Goal，修改范围请走 ANS 变更流程。");
+      r.decisions[p.id] = p.value;
+      saveR();
+      return { number };
+    }
+    if (p.op === "plan") {
+      phase(r, "intake", "clarify", "goals", "plan");
+      if (
+        r.phase === "clarify" &&
+        goalDrafts(r).length &&
+        openQuestions(r).length
+      )
+        throw Error(
+          "请在待决定的问题中关联答复或暂缓，以保留验收条件的前后变化。",
+        );
+      await catchUp(src, r, journal, host);
+      await readMain();
+      const entries = intake(src,r);
+      const clarificationChanges=[];
+      if (decision?.kind==="clarify" && p.clarification) {
+        if(!openQuestions(r).some(q=>q.id===p.clarification.id)) throw Error("澄清问题已变化。");
+        const file=intakeRef(number), before=src.read(file), transcript=conversation(src,number);
+        const entry={id:"I:"+number+":decision:"+decision.id,text:text(p.clarification.text,"澄清原话",2000),
+          thread:r.main?.thread||"",turn:0,kind:"clarification",source:file,by:"项目管理者",at:now()};
+        (transcript.decisions??=[]).push(entry); entries.push(entry);
+        clarificationChanges.push({path:file,before,after:json(transcript)});
+      }
+      const active = entries.filter(
+        (i) =>
+          !["deferred", "dismissed"].includes(r.decisions[i.id]) &&
+          !Array.isArray(r.decisions[i.id]),
+      );
+      if (!active.length && !r.tasks.length && !r.plan?.length)
+        throw Error("先在主会话补充诉求，或将待澄清事项选回本轮。");
+      r.snapshot = entries.map((i) => i.id);
+      r.candidates = active.map((i) => i.id);
+      if (!active.length && !r.tasks.length) {
+        r.phase = "plan";
+        r.plan ??= [];
+        r.stories ??= [];
+        saveDecision(clarificationChanges);
+        return { number };
+      }
+      const j = actionJob(
+        r,
+        "director",
+        "迭代 " + number + " · 导演",
+        directorPrompt({
+          active,
+          previous: r.director || null,
+          decisions: r.decisionHistory || [],
+          alreadyInProgress: Object.keys(r.lanes || {}),
+          carryGoals: v.goals.filter(
+            (g) => r.goals.includes(g.id) && !r.lanes?.[g.id],
+          ),
+          carryTasks: taskSet(r, v).map((c) => ({
+            id: c.id,
+            title: c.title,
+            ac: c.acs,
+            blockers: c.blockers,
+            ref: c.ref,
+          })),
+          other: entries
+            .filter((i) => !r.candidates.includes(i.id))
+            .map((i) => ({ ...i, decision: r.decisions[i.id] })),
+        }),
+        "",
+        r.main?.thread,
+      );
+      r.current = j.key;
+      r.phase = "director";
+      saveDecision(clarificationChanges);
+      return { number };
+    }
+    if (p.op === "approveGoals") {
+      if (
+        goalDrafts(r).some((g) => heldIntakes(r, g).length) ||
+        questions(r).some((q) => q.status !== "answered")
+      )
+        throw Error("请按 Goal 分别确认。");
+      phase(r, "goals");
+      if (p.hash !== goalStamp(r, src, v)) throw Error("Goal 草案已变化。");
+      const owner = text(p.owner, "Goal Owner", 100),
+        approval =
+          "迭代 " + number + " 面板确认：" + text(p.reason, "确认依据");
+      const pack = goalFiles(src, r, owner, approval);
+      r.goals = unique([...r.goals, ...pack.ids]);
+      r.newGoals = unique([...(r.newGoals || []), ...pack.ids]);
+      r.director.goals.forEach((g, i) =>
+        g.intakes.forEach((id) => {
+          r.decisions[id] = unique([
+            ...(Array.isArray(r.decisions[id]) ? r.decisions[id] : []),
+            pack.ids[i],
+          ]);
+        }),
+      );
+      for (const d of r.director.deferred) r.decisions[d.id] = "deferred";
+      const j = actionJob(
+        r,
+        "pm",
+        "迭代 " + number + " · 产品经理",
+        pmPrompt(
+          r.newGoals.map((id) => ({
+            id,
+            goal: pack.ids.includes(id)
+              ? r.director.goals[pack.ids.indexOf(id)]
+              : v.goals.find((g) => g.id === id),
+          })),
+        ),
+        "",
+        r.main?.thread,
+      );
+      r.current = j.key;
+      r.phase = "pm";
+      saveR(pack.changes);
+      return { number };
+    }
+    if (p.op === "carrySelection") {
+      phase(r, "intake", "clarify", "goals", "plan");
+      if (!r.carried?.includes(p.task) || typeof p.include !== "boolean")
+        throw Error("无效的结转任务。");
+      const c = v.cards.find((x) => x.id === p.task);
+      if (
+        p.include &&
+        (!c ||
+          c.blockers.length ||
+          (!c.acs.length && !r.plan?.some((t) => t.existingTask === c.id)))
+      )
+        throw Error("请先补齐原 Task 的验收条件并解除阻塞。");
+      r.selectedCarry = unique([
+        ...r.selectedCarry.filter((id) => id !== p.task),
+        ...(p.include ? [p.task] : []),
+      ]);
+      saveR();
+      return { number };
+    }
+    if (p.op === "revise") {
+      phase(r, "plan");
+      const reason = text(p.reason, "调整要求", 2000);
+      if (!r.stories?.length) throw Error("本轮仅结转既有任务。");
+      const j = actionJob(
+        r,
+        "architect",
+        "迭代 " + number + " · 修订拆分",
+        (r.approvedGoal?.iterationPlan ? contractRule + "\n" : "") + architectPrompt({
+          ...(r.approvedGoal?.iterationPlan ? { iterationPlan: r.approvedGoal.iterationPlan } : {}),
+          stories: r.stories,
+          existingTasks: taskSet(r, v).map((c) => ({
+            id: c.id,
+            goal: c.goal,
+            title: c.title,
+            story: c.story,
+            criteria: c.acs,
+          })),
+          previous: r.plan,
+          reason,
+        }),
+        "",
+        r.main?.thread,
+      );
+      r.current = j.key;
+      r.phase = "architect";
+      saveR();
+      return { number };
+    }
+    if (p.op === "build") {
+      phase(r, "plan");
+      const scope = commitment(src, r, v);
+      if (p.hash !== scope.signature) {
+        const was = Array.isArray(p.included) ? p.included : [],
+          current = scope.rows.filter((x) => x.include).map((x) => x.id);
+        const added = current.filter((x) => !was.includes(x)),
+          removed = was.filter((x) => !current.includes(x));
+        throw Error(
+          "本轮承诺已变化，请重新核对。" +
+            (added.length ? " 新增：" + added.join("、") : "") +
+            (removed.length ? " 移除：" + removed.join("、") : "") +
+            (!added.length && !removed.length
+              ? " 验收、交付、分工或依赖已变化。"
+              : ""),
+        );
+      }
+      const omitted = new Map(
+        r.plan
+          .filter(
+            (t) => t.existingTask && !r.selectedCarry.includes(t.existingTask),
+          )
+          .map((t) => [t.key, t.existingTask]),
+      );
+      const plan = r.plan
+        .filter((t) => !omitted.has(t.key))
+        .map((t) => ({
+          ...t,
+          depends: t.depends.map((id) => omitted.get(id) || id),
+        }));
+      if (!plan.length && !r.selectedCarry.length)
+        throw Error("请先明确要执行的结转任务；也可以结束并结转。");
+      const pack = taskFiles(src, { ...r, plan }, v);
+      r.tasks = unique([...r.tasks, ...pack.ids]);
+      r.implementation = Object.fromEntries(
+        plan.map((t, i) => [
+          pack.ids[i],
+          {
+            role: t.role,
+            work: t.work,
+            method: t.method,
+            handoff: t.handoff,
+            evidence: t.evidence,
+            depends: t.depends.map(
+              (d) => pack.ids[plan.findIndex((row) => row.key === d)] || d,
+            ),
+          },
+        ]),
+      );
+      const revised = plan
+        .filter((t) => t.existingTask)
+        .map((t) => t.existingTask);
+      for (const id of revised) {
+        const old = r.jobs[r.work[id]];
+        if (old?.status === "dispatch-error" && !old.thread)
+          throw Error("先核对原派工结果：" + id);
+        if (old?.thread && old.status === "running") {
+          const snapshot = await host.result(src.root, old.thread);
+          if (snapshot.status === "running")
+            throw Error("原 Task 仍在执行，待结束后再提交新的分工：" + id);
+        }
+      }
+      r.buildSubmittedAt = submittedAt;
+      if (revised.length) buildJobs(r, v, revised);
+      r.phase = "build";
+      r.buildApproved = now();
+      r.approvedCommitment = {
+        at: r.buildApproved,
+        rows: scope.rows.map((row) => ({
+          ...row,
+          taskId:
+            pack.ids[
+              plan.findIndex((t) => (t.existingTask || t.key) === row.id)
+            ] || row.id,
+        })),
+        signature: scope.signature,
+      };
+      saveDecision(pack.changes);
+      return { number };
+    }
+    if (p.op === "test") {
+      phase(r, "built", "review");
+      const ids = activeGoalIds(r, v);
+      const cards = taskSet(r, v).filter(
+        (c) => ids.includes(c.goal) && eligibleScope(r, c),
+      );
+      if (!ids.length || !cards.length)
+        throw Error("没有待回归的 Goal 或 Task。");
+      r.testAttempt = (r.testAttempt || 0) + 1;
+      const j = actionJob(
+        r,
+        "test",
+        "迭代 " + number + " · 回归 " + r.testAttempt,
+        regressionPrompt({
+          goals: ids,
+          tasks: cards.map((c) => ({
+            id: c.id,
+            goal: c.goal,
+            ref: c.ref,
+            ac: c.acs,
+            criteria: c.coverage.items.map(item=>item.id),
+            evidence: c.evidence,
+          })),
+          previous: r.regression || null,
+          retroFollowUp:
+            rootRound.followUp?.trigger === "Review" ||
+            rootRound.followUp?.trigger === "回归"
+              ? rootRound.followUp
+              : null,
+        }),
+        "",
+        r.main?.thread,
+      );
+      r.current = j.key;
+      r.phase = "test";
+      saveDecision();
+      return { number };
+    }
+    if (p.op === "review") {
+      phase(r, "review");
+      const row = r.regression?.find((g) => g.id === p.goal);
+      if (!row || !["accept", "carry", "repair"].includes(p.decision))
+        throw Error("无效 Review 决定。");
+      if (r.outcomes[row.id] === "accepted") throw Error("此 Goal 已处理。");
+      const proofChecks=[];
+      if (p.decision === "accept") {
+        const canonical=v.goals.find(g=>g.id===row.id);
+        if (!canonical) throw Error("找不到 Goal 的批准和签收正本。");
+        const signedRecord=src.read(canonical.ref);
+        const currentView=projectView(src);
+        if (!reviewable(row, currentView, src))
+          throw Error(
+            "需要当前回归证据和原 ANS 中覆盖本 Goal 各项的 Owner 验收记录。",
+          );
+        // The Owner record must still be the same version when the iteration outcome is written.
+        proofChecks.push({path:canonical.ref,before:signedRecord,after:signedRecord});
+        r.outcomes[row.id] = "accepted";
+      } else if (p.decision === "carry") {
+        r.outcomes[row.id] = "carry";
+      } else {
+        const reason = text(p.reason, "退回原因", 2000);
+        const possible = taskSet(r, v)
+          .filter(
+            (c) => c.goal === row.id && !c.accepted && eligibleScope(r, c),
+          )
+          .map((c) => c.id);
+        const ids = p.tasks ?? possible;
+        if (!Array.isArray(ids) || ids.some((id) => !possible.includes(id)))
+          throw Error("退回的 Task 不属于本 Goal 的当前交付。");
+        if (!ids.length) throw Error("没有可退回的未验收任务。");
+        r.repairs ??= {};
+        for (const id of ids) r.repairs[id] = reason;
+        r.outcomes[row.id] = "repair";
+        buildJobs(r, v, ids, submittedAt);
+        r.phase = "build";
+      }
+      saveDecision(proofChecks);
+      return { number };
+    }
+    if (p.op === "finish") {
+      r.outcomes = { ...joined(r).outcomes };
+      if (p.carryRemaining === true)
+        for (const id of r.goals)
+          if (r.outcomes[id] !== "accepted") r.outcomes[id] = "carry";
+      if (r.goals.some((id) => !["accepted", "carry"].includes(r.outcomes[id])))
+        throw Error("先逐项处理 Goal 的验收或结转。");
+      phase(r, "review", "intake", "clarify", "goals", "plan", "built");
+      if (
+        lanes(r).some((l) =>
+          ["pm", "architect", "build", "test"].includes(l.phase),
+        )
+      )
+        throw Error("有 Goal 正在执行，请先完成当前工作。");
+      if (
+        p.carryRemaining !== true &&
+        lanes(r).some(
+          (l) => !["carry", "accepted"].includes(l.outcomes[l.goals[0]]),
+        )
+      )
+        throw Error("仍有 Goal 待处理。");
+      for (const l of lanes(r))
+        if (l.outcomes[l.goals[0]] !== "accepted")
+          l.outcomes[l.goals[0]] = "carry";
+      r.phase = "closed";
+      r.ended = now();
+      r.history = snapshot(taskSet(joined(r), v));
+      saveR();
+      return { number };
+    }
+    if (p.op === "retry") {
+      const j = r.jobs[p.key];
+      if (!j || !["dispatch-error", "error"].includes(j.status))
+        throw Error("没有待重试的运行。");
+      if (j.key !== r.current && r.work[j.task] !== j.key)
+        throw Error("已有更新的运行。");
+      j.retryCount = (j.retryCount || 0) + 1;
+      if (j.status === "dispatch-error") {
+        j.status = "queued";
+        delete j.error;
+      } else {
+        const next = actionJob(
+          r,
+          j.kind,
+          j.title,
+          j.prompt + "\n上次失败原因：" + j.error,
+          j.task,
+          j.thread || j.parent,
+        );
+        if (j.key === r.current) r.current = next.key;
+        else r.work[j.task] = next.key;
+      }
+      saveR();
+      return { number };
+    }
+    throw Error("未知迭代操作。");
+  }
+  async function action(src,v,p,journal,submittedAt=null,operationId=null) {
+    const isNew=p.op==="resolveDecision";
+    const isLegacy=["question","applyReply","teamPick","teamRevise","build","test","review"].includes(p.op);
+    if(!isNew && !isLegacy) return execute(src,v,p,journal,submittedAt,null);
+    if (p.expectedRoot!==src.root) throw Error("项目已切换，请回到原项目。");
+    const r=get(src,p.number);
+    if (!r || terminal(r.phase)) throw Error("请选择当前活动迭代。");
+    if(isNew && (!["chat","panel"].includes(p.channel) || p.lane || (p.thread && p.thread!==r.main?.thread)))
+      throw Error("待办入口、线程或 Goal 范围无效。");
+    if(isNew && p.channel==="chat" && (deskMode(r)!=="decisions" || !r.main?.thread)) throw Error("主会话目前仅收集 Intake，请先启用决策模式。");
+    const fingerprint = digest([p.option,p.text||"",p.baseOption||"",p.criteria||[],p.goals||[],p.intakes||[],p.tasks||[]]);
+    const prior=isNew && r.decisionDeskState?.receipts?.find(x=>x.decisionId===p.decisionId && x.version===p.version);
+    if(prior) {
+      const originalOwner=prior.signedOwner || prior.owner;
+      if(p.owner && originalOwner && String(p.owner).trim()!==originalOwner) throw Error("本版已记录不同的负责人或签收人。");
+      if(prior.option!==p.option || prior.fingerprint && fingerprint!==prior.fingerprint) throw Error("该版本已记录其他决定，请刷新。");
+      return {number:p.number,...(prior.resultGoal?{goal:prior.resultGoal}:{}),receipt:receiptView(r,prior)};
+    }
+    if(isNew && p.sourceId) {
+      await syncMain(src,r,journal,host);
+      v=projectView(src);
+    }
+    const view=publicRound(src,r,v), desk=deskView(src.root,r,view,v);
+    const item=isNew?desk.items.find(i=>i.id===p.decisionId && i.version===p.version):legacyItem(desk.items,p);
+    if(!item) {
+      if(isNew) throw Error("待办已处理、过期或不属于本轮，请重新核对。");
+      return execute(src,v,p,journal,submittedAt,null);
+    }
+    if (isNew && p.sourceId && (item.candidate?.sourceId!==p.sourceId || item.candidate.option!==p.option))
+      throw Error("关联原话或候选选项已变化，请刷新。");
+    const opt=isNew?p.option:legacyOption(p);
+    const record={id:"R-"+digest([item.id,item.version]).slice(0,24),decisionId:item.id,version:item.version,
+      kind:item.kind,title:item.title,lane:item.lane,goal:item.goal,option:opt,label:item.options.find(o=>o.id===opt)?.label||opt,
+      channel:isNew?p.channel:"panel",by:isNew && p.channel==="chat" ? "插件主会话显式操作":"工作台显式操作",at:now(),operationId:operationId||null,
+      scope:item.scope, ...(item.context.revision?{revision:item.context.revision}:{}),
+      ...(item.kind==="build"?{taskIds:item.context.commitment.rows.filter(x=>x.include).map(x=>x.id)}:{}),
+      ...(["test","review"].includes(item.kind)?{taskIds:item.context.tasks.map(x=>x.id)}:{}),
+      ...(item.kind==="review" && item.context.guide.ref?{evidenceRef:item.context.guide.ref}:{}),
+      ...(item.kind==="clarify"?{questionId:item.context.question.id}:{}),
+      ...(item.kind==="goal" && opt!=="__custom"?{owner:p.owner || item.context.owner || "本轮项目管理者"}:{}),
+      ...((p.text||p.answer||p.reason)?{text:String(p.text||p.answer||p.reason).slice(0,5000)}:{}),
+      ...(isNew?{fingerprint}:{}),...(p.sourceId?{sourceId:p.sourceId,sourceThread:r.main?.thread||"",sourceTurn:item.candidate.turn,
+        ...(item.candidate.nativeQuestionId?{nativeQuestionId:item.candidate.nativeQuestionId,cardObserved:item.candidate.cardObserved}:{} )}:{}),
+      ...(item.kind==="review" && opt==="accept"?{signedOwner:item.context.owner}:{}),saved:false};
+    let command=p;
+    if(isNew) {
+      if(item.kind==="review" && opt==="accept" && p.owner && p.owner!==item.context.owner) throw Error("所填姓名与 Goal 正本签收人不一致。");
+      command={...resolveCommand(item,{...p,token:"decision-"+item.version.slice(0,42)}),expectedRoot:src.root,number:r.number};
+      if(item.kind==="clarify") command.hash=view.goalHash;
+    }
+    const result=await execute(src,v,command,journal,submittedAt,record);
+    if(!record.saved) return result;
+    const persisted=get(src,r.number), rec=persisted.decisionDeskState.receipts.find(x=>x.id===record.id);
+    return {...result,receipt:receiptView(persisted,rec)};
+  }
+  async function tick(src, r, journal) {
+    if (!r || terminal(r.phase)) return;
+    const saveR = (files = []) => save(src, r, journal, files);
+    if (r.pendingSources?.length) {
+      try {
+        await catchUp(src, r, journal, host);
+      } catch (e) {
+        r.lastError = "正在等候上轮会话同步：" + e.message;
+        saveR();
+      }
+      return;
+    }
+    if (r.phase === "clarify") {
+      const relay = r.relays.find(
+        (x) => x.state === "queued" || x.state === "sending",
+      );
+      if (!relay || !r.main?.thread) return;
+      try {
+        const c = await syncMain(src, r, journal, host);
+        if (
+          c.turns.some((t) => t.messages.some((m) => m.text === relay.text))
+        ) {
+          relay.state = "sent";
+          saveR();
+          return;
+        }
+        if (c.turns.at(-1)?.status === "running" || relay.state === "sending")
+          return;
+        relay.state = "sending";
+        saveR();
+        await host.send(src.root, r.main.thread, relay.text);
+        relay.state = "sent";
+        saveR();
+      } catch (e) {
+        r.lastError = "导演问题已显示在面板主会话。" + e.message;
+        if (/THREAD_BUSY/.test(e.message)) relay.state = "queued";
+        saveR();
+      }
+      return;
+    }
+    if (!["build", "director", "pm", "architect", "test"].includes(r.phase))
+      return;
+    const v = projectView(src);
+    let j;
+    if (r.phase === "build") {
+      buildJobs(r, v, null);
+      const work = Object.values(r.work)
+        .map((k) => r.jobs[k])
+        .filter(
+          (j) =>
+            j &&
+            eligibleBuild(r, { id: j.task }) &&
+            !["accepted", "carry"].includes(
+              r.outcomes[v.cards.find((c) => c.id === j.task)?.goal],
+            ),
+        );
+      if (
+        (work.length || taskSet(r, v).some((c) => eligibleBuild(r, c))) &&
+        work.every((j) => j.status === "done")
+      ) {
+        r.phase = "built";
+        saveR();
+        return;
+      }
+      const shared = joined(r[parent] || r);
+      const eligible = job => !dependencyReasons(r,job,v,shared).length;
+      j =
+        work.find((q) => q.status === "running") ||
+        work.find((q) => q.status === "queued" && eligible(q));
+      if (!j) {
+        r.lastError = work.some(
+          (q) => q.status === "error" || q.status === "dispatch-error",
+        )
+          ? "任务运行失败，修复后可重试。"
+          : "等待未完成的依赖、解除阻塞或补齐执行任务。";
+        saveR();
+        return;
+      }
+    } else if (["director", "pm", "architect", "test"].includes(r.phase))
+      j = r.jobs[r.current];
+    else return;
+    if (!j || ["dispatch-error", "error", "done"].includes(j.status)) return;
+    if (!j.thread) {
+      await launch(src, r, j, journal, host);
+      return;
+    }
+    let snap;
+    try {
+      snap = await host.result(src.root, j.thread);
+    } catch (e) {
+      r.lastError = e.message;
+      saveR();
+      return;
+    }
+    if (snap.usage) j.usage = snap.usage;
+    j.checked = Date.now();
+    r.lastError = "";
+    j.waitingFor = waitingFor(snap);
+    if (
+      ((j.waitingFor && !["failed","cancelled","canceled","completed","interrupted"].includes(snap.status)) ||
+        ["running", "pending", "idle"].includes(snap.status)) &&
+      snap.result?.availability !== "available"
+    ) {
+      saveR();
+      return;
+    }
+    try {
+      if (
+        snap.status !== "completed" ||
+        snap.result?.availability !== "available"
+      )
+        throw Error(
+          snap.result?.message || "运行结束但未交付有效结果：" + snap.status,
+        );
+      const raw = snap.result.text;
+      let extra = [];
+      if (j.kind === "director") {
+        r.directorBatch = j.key;
+        r.approvedDrafts = {};
+        r.director = directorDraft(
+          parseReply(raw),
+          r.candidates,
+          r.goals.filter((id) => !r.lanes?.[id]),
+        );
+        r.phase = r.director.questions.length
+          ? "clarify"
+          : r.director.goals.length
+            ? "goals"
+            : r.tasks.length
+              ? "plan"
+              : "intake";
+        if (r.director.questions.length && r.main?.thread && deskMode(r)!=="decisions")
+          r.relays.push({
+            state: "queued",
+            text:
+              "[ANS 导演 " +
+              j.requestId +
+              "] 请向用户逐项澄清：\n" +
+              r.director.questions.join("\n"),
+          });
+        if (r.phase === "plan") {
+          r.plan ??= [];
+          r.stories ??= [];
+        }
+        if (!r.director.questions.length)
+          for (const d of r.director.deferred) r.decisions[d.id] = "deferred";
+      } else if (j.kind === "pm") {
+        r.stories = pmStories(checkContractReply(parseReply(raw)), r.newGoals);
+        const next = setJob(
+          r,
+          "architect",
+          "迭代 " + r.number + " · 技术架构师",
+          (r.approvedGoal?.iterationPlan ? contractRule + "\n" : "") + architectPrompt({
+            ...(r.approvedGoal?.iterationPlan ? { iterationPlan: r.approvedGoal.iterationPlan } : {}),
+            stories: r.stories,
+            existingTasks: taskSet(r, v).map((c) => ({
+              id: c.id,
+              goal: c.goal,
+              title: c.title,
+              story: c.story,
+              criteria: c.acs,
+            })),
+          }),
+          "",
+          r.main?.thread,
+        );
+        r.phase = "architect";
+        r.current = next.key;
+      } else if (j.kind === "architect") {
+        r.plan = techTasks(checkContractReply(parseReply(raw)), r.stories, v.cards, r.carried);
+        r.phase = "plan";
+      } else if (j.kind === "build") {
+        Object.assign(j, parseDelivered(src, raw));
+      } else if (j.kind === "test") {
+        const ids = activeGoalIds(r, v),
+          cards = taskSet(r, v).filter(
+            (c) => ids.includes(c.goal) && eligibleScope(r, c),
+          );
+        const rows = regressionReport(
+          src,
+          parseReply(raw),
+          ids,
+          cards.map((c) => c.id),
+          Object.fromEntries(ids.map(id=>[id,v.goals.find(g=>g.id===id)?.coverage.items.map(i=>i.id)||[]])),
+        );
+        for (const row of rows) {
+          if(j.thread) row.runRef="codex://threads/"+encodeURIComponent(j.thread);
+          const expected = cards.filter((c) => c.goal === row.id);
+          if (
+            !expected.length ||
+            expected.some((c) => !row.tasks.includes(c.id)) ||
+            row.tasks.some((id) => !expected.some((c) => c.id === id))
+          )
+            throw Error("回归未完整覆盖 " + row.id + " 的实际 Task");
+          if (
+            row.result === "PASS" &&
+            expected.some((c) => c.gaps.length || c.blockers.length)
+          ) {
+            row.result = "BLOCKED";
+            row.gaps.push("ANS Work Graph 尚有缺失、过期证据或阻塞");
+          }
+        }
+        extra = guideFiles(src, r.number, r.testAttempt, rows);
+        rows.forEach((row, i) => (row.ref = extra[i].path));
+        r.regression = [
+          ...(r.regression || []).filter((g) => !ids.includes(g.id)),
+          ...rows,
+        ];
+        r.phase = "review";
+      }
+      j.status = "done";
+      j.finished = now();
+      delete j.waitingFor;
+      if (j.kind === "build") updateBuildReadiness(r,v);
+      saveR(extra);
+      if (j.kind === "build") return {number:r.number, completedTask:j.task, completedKey:j.key};
+    } catch (e) {
+      const parentRound = get(src, r.number);
+      const saved = r[parent] ? laneOf(parentRound, r.goals[0]) : parentRound;
+      saved.jobs[j.key].status = "error";
+      saved.jobs[j.key].error = e.message;
+      save(src, saved, journal);
+    }
+  }
+  const deskChecks = new Map();
+  async function advanceDesk(src,r,journal) {
+    const state=deskState(r), v=projectView(src);
+    const items=deskView(src.root,r,publicRound(src,r,v),v).items;
+    const pending=items.map(({id,version})=>({id,version}));
+    if(digest(pending)!==digest(state.pending||[])) {state.pending=pending;save(src,r,journal);}
+    const log=await syncMain(src,r,journal,host);
+    const deliveries=state.deliveries??={};
+    const seen = d => log.turns.some(t=>t.turnNumber>d.after && t.messages.some(m=>m.role==="user" && m.text===d.text));
+    let changed=false;
+    function received(d) {
+      d.state="sent"; d.sentAt=now(); changed=true;
+      if(d.type==="receipt") {
+        const record=state.receipts.find(x=>x.id===d.id);
+        if(record){record.acknowledged=true;record.lastAckStage=d.stage;}
+      }
+    }
+    for(const d of Object.values(deliveries)) if(d.state!=="sent" && seen(d)) received(d);
+    const candidates=[];
+    for (const rec of state.receipts||[]) if(needsAck(r,rec)) {
+      const receipt=receiptView(r,rec), key=rec.id+"@"+receipt.stage;
+      const status=({recorded:"已记录",queued:"等待派工",running:"Host 已接手",done:"对应运行已交付",attention:"对应运行需处理"})[receipt.stage];
+      candidates.push([key,{type:"receipt",kind:rec.kind,id:rec.id,stage:receipt.stage,
+        text:"[ANS 决策回执 "+rec.id+"@"+receipt.stage+"] "+rec.title+" · "+rec.label+" · "+status+
+        (receipt.job?" · "+receipt.job.title+" · "+receipt.job.requestId:"")+"。这是工作台已核验的记录，请向用户简短报告。"}]);
+    }
+    for(const item of items) candidates.push([item.id+"@"+item.version,{type:"question",kind:item.kind,id:item.id,version:item.version,
+      options:item.options.filter(o=>!o.disabledReason).map(({id,label})=>({id,label})),text:relayFor(item)}]);
+    const selected=candidates.find(([key])=>{
+      const d=deliveries[key];
+      return !d || d.state==="queued" || (d.state==="sending" && Date.now()-Date.parse(d.at)>90000 && d.attempts<2);
+    });
+    if(!selected || log.turns.at(-1)?.status==="running") { if(changed)save(src,r,journal);return; }
+    const [key,card]=selected;
+    const d=deliveries[key]??={...card,after:log.total,attempts:0};
+    d.state="sending";d.at=now();d.attempts++;
+    save(src,r,journal);
+    try {await host.send(src.root,r.main.thread,d.text);received(d);delete d.error;}
+    catch(e){d.error=String(e.message||e);if(/THREAD_BUSY/.test(d.error))d.state="queued";}
+    save(src,r,journal);
+  }
+  const cursors = new Map();
+  async function advance(src, r, journal) {
+    if (!r || terminal(r.phase)) return;
+    const pool = [r, ...lanes(r).map((l) => laneOf(r, l.goals[0]))].filter(
+      needsTick,
+    );
+    const writer = (l) => l.phase === "build" || l.phase === "test";
+    const writing = pool.find(
+      (l) =>
+        writer(l) &&
+        (l.jobs[l.current]?.status === "running" ||
+          Object.values(l.work).some(
+            (key) => l.jobs[key]?.status === "running",
+          )),
+    );
+    const available = pool.filter(
+      (l) => !writing || l === writing || !writer(l),
+    );
+    if (teamPending(r)) available.push(null);
+    const deskKey=src.root+"/"+r.number;
+    if(deskNeedsPoll(r) && Date.now()>=(deskChecks.get(deskKey)||0)) available.push("decision");
+    if (!available.length) return;
+    const i = cursors.get(src.root) || 0;
+    cursors.set(src.root, i + 1);
+    const current = available[i % available.length];
+    if(current==="decision") {
+      deskChecks.set(deskKey,Date.now()+10000);
+      try { await advanceDesk(src,r,journal); }
+      catch(e){r.lastError="主会话决策同步待重试："+String(e.message||e);save(src,r,journal);}
+      return;
+    }
+    if (current) return tick(src, current, journal);
+    else await advanceTeam(src, r, host, { setJob, save: () => save(src, r, journal), launch: j => launch(src, r, j, journal, host) });
+  }
+  // This is a targeted scheduling hint. Recheck the same committed run and all live
+  // prerequisites in the single writer queue. Ordinary polling also covers a lost hint.
+  async function startUnblocked(src, hint, journal) {
+    const root = all(src)[0];
+    if (!root || root.number !== hint.number || terminal(root.phase)) return;
+    const state = joined(root);
+    if (
+      state.work[hint.completedTask] !== hint.completedKey ||
+      state.jobs[hint.completedKey]?.status !== "done"
+    )
+      return;
+    const pool = [root, ...lanes(root).map((l) => laneOf(root, l.goals[0]))];
+    if (
+      pool.some(
+        (l) =>
+          ["build", "test"].includes(l.phase) &&
+          (l.jobs[l.current]?.status === "running" ||
+            Object.values(l.work).some(
+              (key) => l.jobs[key]?.status === "running",
+            )),
+      )
+    )
+      return;
+    const active = pool.filter(
+      (l) =>
+        l.phase === "build" &&
+        l.approvedCommitment?.rows?.some((row) => row.include),
+    );
+    if (!active.length) return;
+    const v = projectView(src);
+    const source = v.cards.find((c) => c.id === hint.completedTask);
+    if (!source) return;
+    for (const lane of active) {
+      const committed = new Set(
+        lane.approvedCommitment.rows
+          .filter((row) => row.include)
+          .map((row) => row.taskId || row.id),
+      );
+      for (const card of taskSet(lane, v)) {
+        if (
+          !committed.has(card.id) ||
+          card.accepted ||
+          ["accepted", "carry"].includes(lane.outcomes[card.goal]) ||
+          !eligibleScope(lane, card) ||
+          card.blockers.length
+        )
+          continue;
+        const deps = [
+          ...card.dependencies,
+          ...(lane.implementation?.[card.id]?.depends || []),
+        ];
+        if (
+          !deps.includes(source.id) &&
+          !(source.story && deps.includes(source.story))
+        )
+          continue;
+        if (dependencyWaits(lane, v, card, state).length) continue;
+        const existing = lane.jobs[lane.work[card.id]];
+        if (
+          existing &&
+          (existing.kind !== "build" ||
+            existing.status !== "queued" ||
+            existing.thread ||
+            existing.firstAttemptAt)
+        )
+          continue;
+        if (!existing) {
+          if (card.stage === 3 && !card.gaps.length) continue;
+          buildJobs(lane, v, [card.id]);
+        }
+        const job = lane.jobs[lane.work[card.id]];
+        if (job) {
+          observeReady(job, []);
+          await launch(src, lane, job, journal, host);
+          return;
+        }
+      }
+    }
+  }
+  async function startApprovedPM(src,number,goal,journal) {
+    const root = get(src,number);
+    if (!root || terminal(root.phase) || !root.lanes?.[goal]) return;
+    const lane = laneOf(root,goal), job = lane.jobs[lane.current];
+    if (lane.phase === "pm" && job?.kind === "pm" && job.status === "queued" && !job.thread && !job.firstAttemptAt)
+      await launch(src,lane,job,journal,host);
+  }
+  return { action, tick: advance, startApprovedPM, startUnblocked, all };
+}

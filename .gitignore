@@ -1,0 +1,10 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+node_modules/
+outputs/
+local/
+.env
+.env.*
+# Historical utilities are explicitly tracked. Ignore all new local fixture data and diagnostics.
+work/
