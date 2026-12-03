@@ -166,7 +166,9 @@ export async function openHarnessStudio(
             el("p", { class: "ok-line" }, "导入成功：" + res.filePath),
             el("p", { class: "muted" }, res.note),
           );
+          overwriteBox.checked = true;
           await load(scope);
+          await refreshPreview(true);
           await onChanged();
         } catch (e) {
           impNote.replaceChildren(errorLine(e));
@@ -177,8 +179,8 @@ export async function openHarnessStudio(
       "primary",
     );
 
-    async function refreshPreview() {
-      impNote.replaceChildren();
+    async function refreshPreview(keepNote = false) {
+      if (!keepNote) impNote.replaceChildren();
       previewArea.replaceChildren(el("p", { class: "muted" }, "正在生成预览…"));
       try {
         lastPreview = await invoke("harnessPreviewRole", collectParams());
@@ -186,6 +188,11 @@ export async function openHarnessStudio(
           el("p", { class: "muted" }, "目标文件：", el("code", {}, lastPreview.filePath)),
         ];
         if (lastPreview.exists) {
+          const existingFull = (data.hostRoles || []).find(
+            (hr) => hr.slug === lastPreview.slug,
+          );
+          const badAvatar = existingFull && existingFull.avatarCompatible === false;
+          if (badAvatar) overwriteBox.checked = true;
           nodes.push(
             el(
               "div",
@@ -193,10 +200,19 @@ export async function openHarnessStudio(
               el(
                 "strong",
                 {},
-                "检测到同名 CodexHost Role（" +
-                  lastPreview.existing.harnessId +
-                  (lastPreview.existing.model ? " / " + lastPreview.existing.model : "") +
-                  "）",
+                badAvatar
+                  ? "检测到已有角色使用了不兼容的旧头像（" +
+                    existingFull.avatar +
+                    "），覆盖写入将自动修复为 " +
+                    lastPreview.metadata.avatar +
+                    "（原引擎：" +
+                    lastPreview.existing.harnessId +
+                    (lastPreview.existing.model ? " / " + lastPreview.existing.model : "") +
+                    "）"
+                  : "检测到同名 CodexHost Role（" +
+                    lastPreview.existing.harnessId +
+                    (lastPreview.existing.model ? " / " + lastPreview.existing.model : "") +
+                    "）",
               ),
               lastPreview.diff &&
                 el(
@@ -237,6 +253,9 @@ export async function openHarnessStudio(
     const previewBtn = btn("刷新预览", refreshPreview);
     for (const ctrl of [
       slugInput,
+      nameInput,
+      descInput,
+      modelInput,
       modeSelect,
       avatarSelect,
       colorSelect,
@@ -244,6 +263,7 @@ export async function openHarnessStudio(
       thinkingSelect,
       includeSdd,
       preserveRuntime,
+      ...skillChecks.map((x) => x.cb),
     ]) {
       ctrl.addEventListener("change", () => void refreshPreview());
     }
@@ -568,6 +588,9 @@ export async function openHarnessStudio(
       });
       saveBtn.disabled = !data.projectWriteable;
 
+      const matchedHost = hostRoles.find(
+        (hr) => hr.slug === (role.binding?.hostRole || role.defaultSlug),
+      );
       return el(
         "article",
         { class: "round-box harness-role-card", "data-ans-role": role.id },
@@ -581,6 +604,9 @@ export async function openHarnessStudio(
             el("span", { class: "pill" }, role.enabled ? "已启用" : "未启用"),
           role.binding?.hostRole &&
             el("span", { class: "pill" }, "Role: " + role.binding.hostRole),
+          matchedHost &&
+            matchedHost.avatarCompatible === false &&
+            el("span", { class: "pill error" }, "头像不兼容 0.33.0 · 需重新导入覆盖"),
           role.binding?.worktree && el("span", { class: "pill" }, "Worktree"),
         ),
         role.description && el("p", {}, role.description),

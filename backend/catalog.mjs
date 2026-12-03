@@ -41,7 +41,7 @@ export async function codexRequest(run) {
   }
   try {
     await request("initialize", {
-      clientInfo: { name: "ans_sprint", version: "1.10.0" },
+      clientInfo: { name: "ans_sprint", version: "1.10.1" },
       capabilities: { experimentalApi: true },
     });
     child.stdin.write('{"method":"initialized"}\n');

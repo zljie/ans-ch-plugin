@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "ans-sprint",
-  "version": "1.10.0",
+  "version": "1.10.1",
   "name": {
     "en": "ANS Sprint Workbench",
     "zh-CN": "ANS 迭代工作台"

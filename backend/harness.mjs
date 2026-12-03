@@ -18,6 +18,7 @@ export const DEFAULT_ANS_REPO = "zljie/AI-Native-Scrum";
 export const DEFAULT_ANS_REVISION = "78be107c2a6b271c48d37d7cb8a12c3655dc3f2b";
 
 export const ACCENT_COLORS = ["stone", "rose", "mist", "sage", "amber", "aqua"];
+// Keep strictly to the 16 universal builtin otter avatars supported across CodexHost >=0.33.0.
 export const BUILTIN_AVATARS = [
   "pm-otter",
   "frontend-otter",
@@ -35,17 +36,13 @@ export const BUILTIN_AVATARS = [
   "audio-otter",
   "scholar-otter",
   "data-otter",
-  "advisor-otter",
-  "builder-otter",
-  "wizard-otter",
-  "sailor-otter",
 ];
 
 export const DEFAULT_ROLE_PRESETS = {
   director: {
     label: "迭代导演",
     slug: "ans-director",
-    avatar: "builtin:advisor-otter",
+    avatar: "builtin:idea-otter",
     accentColor: "amber",
     seat: "director",
     summary: "收敛需求澄清、统筹团队多方案评估并把关 Goal 合同边界。",
@@ -69,7 +66,7 @@ export const DEFAULT_ROLE_PRESETS = {
   developer_agent: {
     label: "开发",
     slug: "ans-developer",
-    avatar: "builtin:builder-otter",
+    avatar: "builtin:backend-otter",
     accentColor: "stone",
     seat: "dev",
     summary: "在授权范围内按稳定测试与契约实现交付切片并产出真实证据。",
@@ -574,6 +571,14 @@ function parseYamlSafe(raw) {
   }
 }
 
+function isValidAvatar(avatar) {
+  return (
+    (avatar.startsWith("builtin:") &&
+      BUILTIN_AVATARS.includes(avatar.slice("builtin:".length))) ||
+    /^custom:[a-zA-Z0-9_-]{1,64}\.(png|jpg|jpeg|webp)$/.test(avatar)
+  );
+}
+
 export function listHostRoles() {
   const dir = rolesDir();
   if (!fs.existsSync(dir)) return [];
@@ -591,11 +596,13 @@ export function listHostRoles() {
       if (st.size > 1_000_000) continue;
       const raw = fs.readFileSync(full, "utf8");
       const { meta, body } = parseFrontmatter(raw);
+      const avatar = String(meta.avatar || "builtin:classic-otter");
       out.push({
         slug,
         name: String(meta.name || slug),
         description: String(meta.description || ""),
-        avatar: String(meta.avatar || "builtin:classic-otter"),
+        avatar,
+        avatarCompatible: isValidAvatar(avatar),
         accentColor: ACCENT_COLORS.includes(meta.accentColor)
           ? meta.accentColor
           : "stone",
@@ -1010,17 +1017,13 @@ function validateRoleMetadata(params, role, existing) {
       ? params.description
       : role.description || "",
   ).trim();
-  const avatar = String(
-    params.avatar || (preserveRuntime ? existing.avatar : role.defaultAvatar) || "builtin:classic-otter",
-  ).trim();
-  if (
-    !(
-      (avatar.startsWith("builtin:") &&
-        BUILTIN_AVATARS.includes(avatar.slice("builtin:".length))) ||
-      /^custom:[a-zA-Z0-9_-]{1,64}\.(png|jpg|jpeg|webp)$/.test(avatar)
-    )
-  )
-    throw Error("头像标识无效：" + avatar);
+  const fallbackAvatar =
+    preserveRuntime && existing?.avatar && isValidAvatar(existing.avatar)
+      ? existing.avatar
+      : role.defaultAvatar || "builtin:classic-otter";
+  const avatar = String(params.avatar || fallbackAvatar).trim();
+  if (!isValidAvatar(avatar))
+    throw Error("头像标识无效或不兼容当前 CodexHost（须为 16 种内置水獭头像之一）：" + avatar);
   const accentColor = String(
     params.accentColor ||
       (preserveRuntime ? existing.accentColor : role.defaultAccentColor) ||

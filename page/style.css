@@ -400,11 +400,13 @@
   margin-block: 11px;
   font-size: 13px;
 }
-.ans form input,
+.ans input:not([type="checkbox"]):not([type="radio"]),
 .ans textarea {
   width: 100%;
+  box-sizing: border-box;
   border: 1px solid var(--edge);
   background: var(--bg);
+  color: var(--ink);
   border-radius: 5px;
   padding: 8px;
 }
@@ -465,13 +467,15 @@
     grid-template-columns: repeat(5, minmax(160px, 1fr));
   }
 }
-.ans form label.pick {
+.ans label.pick {
   display: flex;
   align-items: center;
   gap: 8px;
 }
-.ans form label.pick input {
+.ans label.pick input {
   width: auto;
+  flex: none;
+  margin: 0;
 }
 .ans .context select {
   font-size: 12px;
@@ -944,15 +948,26 @@
 }
 .ans .harness-bind-row {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
   gap: 10px;
   align-items: end;
   margin-block: 10px;
 }
-.ans .harness-bind-row label {
+.ans .harness-bind-row > label:not(.pick) {
   display: grid;
   gap: 4px;
   font-size: 12px;
+  min-width: 0;
+}
+.ans .harness-bind-row select,
+.ans .harness-bind-row input:not([type="checkbox"]) {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+.ans .harness-bind-row > label.pick {
+  align-self: center;
+  font-size: 13px;
 }
 .ans .harness-stage-grid {
   display: grid;

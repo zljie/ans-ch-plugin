@@ -6,6 +6,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { activate } from "../backend/index.mjs";
 import {
+  BUILTIN_AVATARS,
+  DEFAULT_ROLE_PRESETS,
   extractInitdirFiles,
   listHostRoles,
   readBindings,
@@ -532,6 +534,15 @@ function makeSandbox() {
 }
 
 test("ANS source loader, asset visualization, and CodexHost Role import + binding", async () => {
+  // All built-in role presets must use universal CodexHost >=0.33.0 avatars (16-avatar set).
+  assert.equal(BUILTIN_AVATARS.length, 16);
+  for (const [roleId, preset] of Object.entries(DEFAULT_ROLE_PRESETS)) {
+    assert.ok(
+      preset.avatar.startsWith("builtin:") &&
+        BUILTIN_AVATARS.includes(preset.avatar.slice("builtin:".length)),
+      roleId + " preset avatar must be compatible with CodexHost 0.33.0: " + preset.avatar,
+    );
+  }
   const s = makeSandbox();
   try {
     await assert.rejects(
