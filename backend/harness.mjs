@@ -515,13 +515,25 @@ function createProjectReader(src) {
   return {
     root: src.root,
     read(rel) {
-      return src.read(rel);
+      try {
+        return src.read(rel);
+      } catch {
+        return null;
+      }
     },
     listSkills() {
       const found = [];
-      for (const dir of src.list(".ai/skills")) {
-        const ref = dir + "/SKILL.md";
-        if (src.exists(ref)) found.push(ref);
+      for (const entry of src.list(".ai/skills")) {
+        try {
+          if (
+            !fs.statSync(src.file(entry), { throwIfNoEntry: false })?.isDirectory()
+          )
+            continue;
+          const ref = entry + "/SKILL.md";
+          if (src.exists(ref)) found.push(ref);
+        } catch {
+          /* Skip non-directory files like .ai/skills/README.md or unreadable entries. */
+        }
       }
       return found.sort();
     },

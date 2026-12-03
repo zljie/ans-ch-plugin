@@ -216,6 +216,8 @@ function makeSandbox() {
   put("dev-flow.yaml", fs.readFileSync(path.join(sourceRepo, "dev-flow.yaml"), "utf8"));
   const extracted = extractInitdirFiles(path.join(sourceRepo, "initdir.sh"));
   for (const [rel, body] of Object.entries(extracted)) put(rel, body);
+  // Real ANS projects include non-directory files like .ai/skills/README.md inside .ai/skills/.
+  put(".ai/skills/README.md", "# Skills index\n");
   put("AGENTS.md", "# Demo Project\n");
 
   const roomId = "11111111-2222-4333-8444-555555555555";

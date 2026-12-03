@@ -43,7 +43,11 @@ export async function openHarnessStudio(
       feedback.replaceChildren();
       render();
     } catch (e) {
-      if (d.open) feedback.replaceChildren(errorLine(e));
+      if (d.open)
+        feedback.replaceChildren(
+          errorLine(e),
+          btn("重试读取", () => load(scope)),
+        );
     }
   }
 
@@ -855,10 +859,10 @@ export async function openHarnessStudio(
             : tab === "prompts"
               ? renderPromptsTab()
               : renderSddTab();
-    stage.replaceChildren(scopeBar, nav, feedback, body);
+    stage.replaceChildren(scopeBar, nav, body);
   }
 
-  content.append(stage);
+  content.append(feedback, stage);
   await load("auto");
   return d;
 }
