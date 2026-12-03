@@ -29,6 +29,8 @@ export function jobRow(job, live, title = job.title) {
   const working = ["queued", "running"].includes(job.status);
   const awaiting = job.queueState === "human" || (job.status === "running" && !!job.waitingFor);
   const row = el("article", { class: "job-line" }, el("strong", {}, title),
+    job.hostRole && el("span", { class: "pill" }, "Role: " + job.hostRole),
+    job.worktree && el("span", { class: "pill" }, "Worktree"),
     el("span", {}, (!live && working ? "最后记录 · " : "") + jobStatus(job)));
   const metric = (label, ms) => {
     const time = duration(ms);

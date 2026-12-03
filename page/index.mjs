@@ -2,6 +2,7 @@ import { attentionBar } from "./attention.mjs";
 import { coverageRows } from "./review.mjs";
 import { standupPanel, retroPanel } from "./agile.mjs";
 import { chooseProject } from "./projects.mjs";
+import { openHarnessStudio } from "./harness.mjs";
 import {
   el,
   btn,
@@ -107,9 +108,14 @@ export function mount(root, api) {
   }
   async function landing(seq) {
     const open = btn("选择项目 ▾", () => projectDialog(), "project-trigger");
+    const harnessBtn = btn(
+      "驾驭资产",
+      () => openHarnessStudio(shell, rpc, { onChanged: () => refresh() }),
+      "textbtn",
+    );
     const msg = el("p", { role: "status" }, "正在读取本机 Codex 项目…");
     body.replaceChildren(
-      el("div", { class: "project-bar" }, open),
+      el("div", { class: "project-bar" }, open, harnessBtn),
       el(
         "section",
         { class: "welcome" },
@@ -786,7 +792,19 @@ export function mount(root, api) {
       if (card && sameBoard()) detail(card,sprint);
     };
     const attention = full ? attentionBar(round,navigate,openCard) : null;
-    if (!model.sample) projectBar.append(btn("刷新", () => refresh(), "textbtn"));
+    if (!model.sample)
+      projectBar.append(
+        btn("刷新", () => refresh(), "textbtn"),
+        btn(
+          "驾驭资产",
+          () =>
+            openHarnessStudio(shell, rpc, {
+              expectedRoot: model.root,
+              onChanged: () => refresh(),
+            }),
+          "textbtn",
+        ),
+      );
     const viewKey = [context, selectedRound, section, focusedGoal].join("/");
     const standup = section === "runs" && !focusedGoal && standupPanel(round,openCard);
     const content = el("section", {

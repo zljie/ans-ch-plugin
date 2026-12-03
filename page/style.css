@@ -902,3 +902,90 @@
   text-align: start;
   overflow-wrap: anywhere;
 }
+.ans .harness-studio-dialog {
+  width: min(960px, 94vw);
+  max-width: 96vw;
+}
+.ans .harness-stage,
+.ans .harness-stack {
+  display: grid;
+  gap: 12px;
+}
+.ans .harness-tabs {
+  margin: 4px 0;
+}
+.ans .harness-split {
+  display: grid;
+  grid-template-columns: minmax(190px, 260px) minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+.ans .harness-list {
+  display: grid;
+  gap: 6px;
+  max-height: 58vh;
+  overflow: auto;
+}
+.ans .harness-detail {
+  min-width: 0;
+  margin: 0;
+}
+.ans .harness-doc {
+  max-height: 54vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  border: 1px solid var(--edge);
+  background: var(--bg, var(--cx-page-bg));
+  font-size: 12px;
+  line-height: 1.5;
+}
+.ans .harness-bind-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 10px;
+  align-items: end;
+  margin-block: 10px;
+}
+.ans .harness-bind-row label {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+}
+.ans .harness-stage-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+  margin-block: 10px;
+}
+.ans .harness-stage-card {
+  padding: 10px 12px;
+  border: 1px solid var(--edge);
+  border-radius: var(--radius);
+  background: var(--bg, var(--cx-page-bg));
+}
+.ans .harness-check-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 6px;
+  margin-top: 8px;
+}
+.ans .ok-line {
+  color: var(--accent);
+  font-weight: 600;
+}
+.ans .utterance.system-notice {
+  background: color-mix(in srgb, var(--accent) 6%, var(--surface));
+  padding-inline: 10px;
+  border-radius: var(--radius);
+}
+.ans .chat-mentions {
+  margin-bottom: 4px;
+}
+@media (max-width: 720px) {
+  .ans .harness-split {
+    grid-template-columns: 1fr;
+  }
+}

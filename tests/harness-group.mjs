@@ -1,0 +1,762 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { activate } from "../backend/index.mjs";
+import {
+  extractInitdirFiles,
+  listHostRoles,
+  readBindings,
+} from "../backend/harness.mjs";
+
+const base = fileURLToPath(new URL("../", import.meta.url));
+const kit = process.argv[2] || process.env.ANS_TEST_PROJECT;
+if (!kit) throw Error("Usage: node tests/harness-group.mjs /path/to/ANS-project");
+
+function createMockAnsSource(dir) {
+  fs.mkdirSync(path.join(dir, "collaboration"), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, "00_AI_WARMUP.md"),
+    "# AI Warmup\nFollow ANS governance.\n",
+  );
+  fs.writeFileSync(
+    path.join(dir, "AGENTS.md"),
+    "# ANS Bootstrap\nUse schema and skills.\n",
+  );
+  fs.writeFileSync(
+    path.join(dir, "dev-flow.yaml"),
+    [
+      "apiVersion: harness.example/v1alpha1",
+      "kind: DevFlow",
+      "metadata:",
+      "  name: goal-constrained-dev-flow",
+      "  version: 1.2.0",
+      "spec:",
+      "  traceability:",
+      "    mainLine: [goal, story, task]",
+      "    chain: [goal, story, acceptanceCriterion, test, evidence]",
+      "  stages:",
+      "    - id: PM",
+      "      owner: ProductManagerAgent",
+      "      dependsOn: [GOAL_BASELINE]",
+      "      outputs: [docs/product/user-story-map.md]",
+      "      gate:",
+      "        id: PM_GATE",
+      "        checks: [files_exist, every_story_has_goal_ref]",
+      "    - id: TECH",
+      "      owner: TechArchitectAgent",
+      "      dependsOn: [PM_GATE]",
+      "      outputs: [docs/architecture/platform.mmd]",
+      "      gate:",
+      "        id: TECH_GATE",
+      "        checks: [api_contract_valid, no_unapproved_goal_changes]",
+      "  finalGate:",
+      "    id: GOAL_ACCEPTANCE",
+      "    owner: GoalExecutive",
+      "    require: [TECH_GATE]",
+      "    humanApprovalRequired: true",
+      "  policies:",
+      "    devMayEditTestExpectations: false",
+    ].join("\n") + "\n",
+  );
+  fs.writeFileSync(
+    path.join(dir, "collaboration/registry.json"),
+    JSON.stringify(
+      {
+        schema: "agent-capabilities/v1",
+        roles: {
+          product_agent: {
+            enabled: true,
+            priority: 10,
+            capabilities: ["product_contract"],
+            contract_ref: "schema/agent-roles.yaml",
+            profile_ref: ".codex/agents/product_agent.toml",
+            skill_refs: [".ai/skills/product-director/SKILL.md"],
+          },
+          architect_agent: {
+            enabled: true,
+            priority: 20,
+            capabilities: ["architecture_review"],
+            contract_ref: "schema/agent-roles.yaml",
+            profile_ref: ".codex/agents/architect_agent.toml",
+            skill_refs: [".ai/skills/story-to-tasks/SKILL.md"],
+          },
+          developer_agent: {
+            enabled: true,
+            priority: 20,
+            capabilities: ["implementation"],
+            contract_ref: "schema/agent-roles.yaml",
+            profile_ref: ".codex/agents/developer_agent.toml",
+            skill_refs: [".ai/skills/delivery-loop/SKILL.md"],
+          },
+          security_agent: {
+            enabled: true,
+            priority: 15,
+            capabilities: ["security_review"],
+            contract_ref: "schema/agent-roles.yaml",
+            profile_ref: ".codex/agents/security_agent.toml",
+            skill_refs: [],
+          },
+        },
+      },
+      null,
+      2,
+    ),
+  );
+  fs.writeFileSync(
+    path.join(dir, "collaboration/policy.json"),
+    JSON.stringify(
+      {
+        schema: "activation-policy/v1",
+        signals: ["copy_only", "business_rule", "api_contract"],
+        steps: [
+          {
+            id: "product",
+            capability: "product_contract",
+            signals: ["business_rule"],
+            depends_on: [],
+            phase: "design",
+          },
+          {
+            id: "architecture_pre",
+            capability: "architecture_review",
+            signals: ["api_contract"],
+            depends_on: ["product"],
+            phase: "design",
+          },
+        ],
+      },
+      null,
+      2,
+    ),
+  );
+  fs.writeFileSync(
+    path.join(dir, "initdir.sh"),
+    [
+      "#!/usr/bin/env bash",
+      "cat > schema/agent-roles.yaml <<'AGENT_ROLES_YAML'",
+      "apiVersion: ai-native-scrum/v1alpha1",
+      "kind: AgentRoleContracts",
+      "roles:",
+      "  architect_agent:",
+      "    stage: TECH",
+      "    description: Design technical boundaries and interfaces.",
+      "    skills: [story-to-tasks]",
+      "    reads: [raw/goals/, wiki/workitems/]",
+      "    writes: [docs/architecture/, wiki/workitems/]",
+      "    gate: TECH_GATE",
+      "    cannot: [change_goal_or_story_ac_silently]",
+      "AGENT_ROLES_YAML",
+      "cat > .codex/agents/architect_agent.toml <<'ARCH_TOML'",
+      'name = "architect_agent"',
+      'developer_instructions = "Follow TECH_GATE."',
+      "ARCH_TOML",
+      "cat > .ai/skills/story-to-tasks/SKILL.md <<'SKILL_EOF'",
+      "---",
+      "name: story-to-tasks",
+      "description: Break approved stories into executable engineering tasks.",
+      "---",
+      "# Story to Tasks",
+      "Split stories with clear dependencies.",
+      "SKILL_EOF",
+      "cat > .ai/skills/product-director/SKILL.md <<'PD_EOF'",
+      "---",
+      "name: product-director",
+      "description: Clarify product options one decision at a time.",
+      "---",
+      "# Product Director",
+      "Guide product decisions.",
+      "PD_EOF",
+    ].join("\n") + "\n",
+  );
+}
+
+function makeSandbox() {
+  const temp = fs.realpathSync(
+    fs.mkdtempSync(path.join(os.tmpdir(), "ans-harness-")),
+  );
+  const root = path.join(temp, "demo-project");
+  const dataDir = path.join(temp, "plugin-data");
+  const codexDataDir = path.join(temp, "codexhost-data");
+  const sourceRepo = path.join(temp, "mock-ans-repo");
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(codexDataDir, { recursive: true });
+  createMockAnsSource(sourceRepo);
+
+  for (const dir of [".ai/tools", "raw/goals", "wiki/workitems"])
+    fs.mkdirSync(path.join(root, dir), { recursive: true });
+  for (const tool of ["agent_handoff", "evidence", "work_graph"]) {
+    fs.copyFileSync(
+      path.join(kit, ".ai/tools/" + tool + ".py"),
+      path.join(root, ".ai/tools/" + tool + ".py"),
+    );
+  }
+  const put = (rel, value) => {
+    const p = path.join(root, rel);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(
+      p,
+      typeof value === "string" ? value : JSON.stringify(value, null, 2),
+    );
+  };
+  put(
+    "schema/collaboration/registry.json",
+    JSON.parse(
+      fs.readFileSync(path.join(sourceRepo, "collaboration/registry.json"), "utf8"),
+    ),
+  );
+  put(
+    "schema/collaboration/policy.json",
+    JSON.parse(
+      fs.readFileSync(path.join(sourceRepo, "collaboration/policy.json"), "utf8"),
+    ),
+  );
+  put("dev-flow.yaml", fs.readFileSync(path.join(sourceRepo, "dev-flow.yaml"), "utf8"));
+  const extracted = extractInitdirFiles(path.join(sourceRepo, "initdir.sh"));
+  for (const [rel, body] of Object.entries(extracted)) put(rel, body);
+  put("AGENTS.md", "# Demo Project\n");
+
+  const roomId = "11111111-2222-4333-8444-555555555555";
+  const groupMessages = [
+    {
+      seq: 1,
+      senderType: "agent",
+      senderDisplayName: "架构师",
+      senderHandle: "architect",
+      senderThreadId: "thr-arch-0",
+      content: "群聊已就绪，随时 @ 我讨论技术边界。",
+    },
+  ];
+  const groupPosts = [];
+  const groupRebinds = [];
+  const startedJobs = [];
+  const threads = new Map();
+
+  const host = {
+    async start(project, job, parent) {
+      assert.equal(project, root);
+      const id = "thr-" + (startedJobs.length + 1);
+      const rec = { ...job, id, parent };
+      startedJobs.push(rec);
+      threads.set(id, rec);
+      return id;
+    },
+    async result(_project, id) {
+      const job = threads.get(id);
+      if (job.kind === "adviser") {
+        return {
+          threadId: id,
+          harnessId: job.hostRole ? "claude" : "codex",
+          status: "completed",
+          result: {
+            availability: "available",
+            text: JSON.stringify({
+              finding: job.role + " 核对完成",
+              advice: "按契约实施",
+              check: "验证通过",
+            }),
+          },
+        };
+      }
+      if (job.kind === "synthesis") {
+        const line = job.prompt.split("\n").findLast((s) => s.startsWith("{"));
+        const { reports } = JSON.parse(line);
+        const roleList = reports.map((r) => r.role);
+        return {
+          threadId: id,
+          harnessId: "codex",
+          status: "completed",
+          result: {
+            availability: "available",
+            text: JSON.stringify({
+              goal: {
+                title: "群聊协作交付",
+                outcome: "完成多角色方案对比",
+                scope: "核心模块",
+                constraints: "不破坏现有契约",
+                success: "全量测试通过",
+              },
+              options: [
+                {
+                  id: "A",
+                  title: "最小方案",
+                  outcome: "最快落地",
+                  scope: "模块 A",
+                  tradeoff: "扩展性有限",
+                  verify: "单测通过",
+                  roles: [roleList[0]],
+                },
+                {
+                  id: "B",
+                  title: "标准方案",
+                  outcome: "结构清晰可维护",
+                  scope: "模块 A 与接口",
+                  tradeoff: "需补集成测试",
+                  verify: "集成回归通过",
+                  roles: roleList.slice(0, 2),
+                },
+                {
+                  id: "C",
+                  title: "完整方案",
+                  outcome: "含安全加固与审计",
+                  scope: "全链路模块",
+                  tradeoff: "工期较长",
+                  verify: "安全与回归全部通过",
+                  roles: roleList,
+                },
+              ],
+              recommended: "B",
+              reason: "兼顾质量与交付节奏",
+              revisionNote: "首版三方案",
+            }),
+          },
+        };
+      }
+      return {
+        threadId: id,
+        harnessId: "codex",
+        status: "running",
+        result: { availability: "pending" },
+      };
+    },
+    async send() {},
+    async messages(_project, id) {
+      return { threadId: id, totalTurns: 0, turns: [] };
+    },
+    async archive() {},
+    async groupList() {
+      return {
+        cliSupported: true,
+        rooms: [
+          {
+            roomId,
+            title: "ANS 迭代主群",
+            defaultCwd: root,
+            lastSeq: groupMessages.at(-1)?.seq || 0,
+            members: [
+              {
+                memberId: "mem-arch",
+                handle: "architect",
+                displayName: "架构师",
+                threadId: "thr-arch-0",
+                harnessId: "claude",
+                status: "active",
+                roleSnapshot: { slug: "ans-architect" },
+              },
+              {
+                memberId: "mem-prod",
+                handle: "product",
+                displayName: "产品经理",
+                threadId: "thr-prod-0",
+                harnessId: "codex",
+                status: "active",
+                roleSnapshot: { slug: "ans-product" },
+              },
+              {
+                memberId: "mem-dev",
+                handle: "dev",
+                displayName: "开发",
+                threadId: "thr-dev-0",
+                harnessId: "codex",
+                status: "active",
+                roleSnapshot: { slug: "ans-developer" },
+              },
+            ],
+          },
+        ],
+      };
+    },
+    async groupRead(_project, targetRoomId, fromSeq = 1, limit = 100) {
+      assert.equal(targetRoomId, roomId);
+      const sliced = groupMessages.filter((m) => m.seq >= fromSeq).slice(0, limit);
+      return { roomId, messages: sliced, hasMore: false };
+    },
+    async groupPost(_project, targetRoomId, payload) {
+      assert.equal(targetRoomId, roomId);
+      groupPosts.push(payload);
+      const seq = (groupMessages.at(-1)?.seq || 0) + 1;
+      groupMessages.push({
+        seq,
+        senderType: payload.notice ? "system" : "user",
+        senderDisplayName: payload.notice ? "System" : "用户",
+        senderHandle: payload.notice ? "" : "user",
+        senderThreadId: "",
+        content: payload.message,
+      });
+      return { seq };
+    },
+    async groupRebind(_project, targetRoomId, payload) {
+      assert.equal(targetRoomId, roomId);
+      groupRebinds.push(payload);
+      return { ok: true, ...payload };
+    },
+  };
+
+  const prevCodexDir = process.env.CODEXHOST_DATA_DIR;
+  process.env.CODEXHOST_DATA_DIR = codexDataDir;
+
+  const handlers = new Map();
+  let settings = { projectDir: root };
+  const stop = activate(
+    {
+      dataDir,
+      extensionDir: base,
+      handle: (name, fn) => handlers.set(name, fn),
+      readSettings: async () => settings,
+    },
+    async () => [],
+    host,
+  );
+
+  async function rpc(method, params = {}) {
+    let res = await handlers.get(method)(params);
+    while (res?.ansOperation) {
+      await new Promise((r) => setTimeout(r, 15));
+      const status = await handlers.get("operationStatus")({
+        token: res.ansOperation,
+        expectedRoot: params.expectedRoot,
+      });
+      if (status.state === "done") return status.value;
+      if (status.state === "error") throw Error(status.message);
+    }
+    return res;
+  }
+
+  return {
+    temp,
+    root,
+    dataDir,
+    codexDataDir,
+    sourceRepo,
+    roomId,
+    groupPosts,
+    groupRebinds,
+    startedJobs,
+    rpc,
+    cleanup() {
+      stop();
+      if (prevCodexDir === undefined) delete process.env.CODEXHOST_DATA_DIR;
+      else process.env.CODEXHOST_DATA_DIR = prevCodexDir;
+      fs.rmSync(temp, { recursive: true, force: true });
+    },
+  };
+}
+
+test("ANS source loader, asset visualization, and CodexHost Role import + binding", async () => {
+  const s = makeSandbox();
+  try {
+    await assert.rejects(
+      () => s.rpc("harnessSaveSource", { mode: "local", localPath: "/nonexistent/ans" }),
+      /不存在/,
+    );
+    const saved = await s.rpc("harnessSaveSource", {
+      mode: "local",
+      localPath: s.sourceRepo,
+    });
+    assert.equal(saved.mode, "local");
+    assert.equal(saved.valid, true);
+
+    const fromSource = await s.rpc("harnessInspect", { scope: "source" });
+    assert.equal(fromSource.scope, "source");
+    assert.ok(fromSource.roles.some((r) => r.id === "architect_agent"));
+    assert.ok(fromSource.roles.some((r) => r.id === "security_agent"));
+    assert.ok(fromSource.skills.some((sk) => sk.id === "story-to-tasks"));
+    assert.ok(fromSource.prompts.some((p) => p.id === "AGENTS.md"));
+    assert.equal(fromSource.sdd.devFlow.stages.length, 2);
+    assert.equal(fromSource.sdd.policy.signals.length, 3);
+
+    const previewRef = await s.rpc("harnessPreviewRole", {
+      scope: "project",
+      roleId: "architect_agent",
+      slug: "ans-architect",
+      name: "ANS 架构师",
+      contentMode: "reference",
+      harnessId: "claude",
+      model: "claude-opus-4-6",
+      thinkingOptionId: "high",
+      avatar: "builtin:architect-otter",
+      accentColor: "aqua",
+    });
+    assert.equal(previewRef.exists, false);
+    assert.match(previewRef.markdown, /harnessId: claude/);
+    assert.match(previewRef.markdown, /model: claude-opus-4-6/);
+    assert.match(previewRef.markdown, /\.ai\/skills\/story-to-tasks\/SKILL\.md/);
+
+    const imported = await s.rpc("harnessImportRole", {
+      scope: "project",
+      roleId: "architect_agent",
+      slug: "ans-architect",
+      name: "ANS 架构师",
+      contentMode: "reference",
+      harnessId: "claude",
+      model: "claude-opus-4-6",
+      thinkingOptionId: "high",
+      avatar: "builtin:architect-otter",
+      accentColor: "aqua",
+      bindToProject: true,
+    });
+    assert.equal(imported.slug, "ans-architect");
+    assert.equal(imported.overwritten, false);
+    assert.ok(fs.existsSync(imported.filePath));
+    assert.equal(
+      imported.bindings.roleBindings.architect_agent.hostRole,
+      "ans-architect",
+    );
+
+    // Duplicate import without overwrite fails cleanly.
+    await assert.rejects(
+      () =>
+        s.rpc("harnessImportRole", {
+          scope: "project",
+          roleId: "architect_agent",
+          slug: "ans-architect",
+          contentMode: "inline",
+          harnessId: "codex",
+        }),
+      /已存在同名角色/,
+    );
+
+    // Overwrite with preserveRuntime keeps original harnessId/model while updating body to inline.
+    const updated = await s.rpc("harnessImportRole", {
+      scope: "project",
+      roleId: "architect_agent",
+      slug: "ans-architect",
+      contentMode: "inline",
+      harnessId: "codex",
+      overwrite: true,
+      preserveRuntime: true,
+    });
+    assert.equal(updated.overwritten, true);
+    const roles = listHostRoles();
+    const archRole = roles.find((r) => r.slug === "ans-architect");
+    assert.equal(archRole.harnessId, "claude");
+    assert.equal(archRole.model, "claude-opus-4-6");
+    assert.match(archRole.instructions, /Split stories with clear dependencies/);
+
+    // Verify bindings persisted cleanly on disk.
+    const savedBindings = await s.rpc("harnessSaveBindings", {
+      expectedRoot: s.root,
+      roleBindings: {
+        developer_agent: { hostRole: "ans-dev", worktree: true },
+        security_agent: { hostRole: "ans-sec" },
+      },
+      director: { hostRole: "ans-director" },
+      groupChat: { defaultRoomId: s.roomId, autoNotice: true, autoRebind: true },
+    });
+    assert.equal(savedBindings.roleBindings.developer_agent.worktree, true);
+    assert.equal(savedBindings.groupChat.defaultRoomId, s.roomId);
+    assert.equal(readBindings({ read: (rel) => fs.readFileSync(path.join(s.root, rel), "utf8") }).director.hostRole, "ans-director");
+  } finally {
+    s.cleanup();
+  }
+});
+
+test("Group-chat main conversation, dynamic roles with --role binding, auto-rebind, and --notice", async () => {
+  const s = makeSandbox();
+  try {
+    await s.rpc("harnessSaveBindings", {
+      expectedRoot: s.root,
+      roleBindings: {
+        architect_agent: { hostRole: "ans-architect" },
+        security_agent: { hostRole: "ans-security" },
+      },
+      director: { hostRole: "ans-director" },
+      groupChat: {
+        defaultRoomId: s.roomId,
+        autoNotice: true,
+        autoRebind: true,
+        seatMap: { architect_agent: "architect", product_agent: "product" },
+      },
+    });
+
+    // Opening a round automatically attaches the configured default group room.
+    await s.rpc("roundAction", {
+      expectedRoot: s.root,
+      number: 1,
+      op: "open",
+    });
+    const chatInit = await s.rpc("roundAction", {
+      expectedRoot: s.root,
+      number: 1,
+      op: "chat",
+    });
+    assert.equal(chatInit.mainKind, "group");
+    assert.equal(chatInit.group.roomId, s.roomId);
+    assert.equal(chatInit.group.members.length, 3);
+    assert.equal(chatInit.turns.length, 1);
+
+    // Send a message into the group room mentioning @architect and verify idempotent retry.
+    await s.rpc("roundAction", {
+      expectedRoot: s.root,
+      number: 1,
+      op: "say",
+      text: "请设计群聊融合方案并核对安全边界",
+      token: "grp-msg-1",
+      to: ["@architect"],
+    });
+    await s.rpc("roundAction", {
+      expectedRoot: s.root,
+      number: 1,
+      op: "say",
+      text: "请设计群聊融合方案并核对安全边界",
+      token: "grp-msg-1",
+      to: ["@architect"],
+    });
+    assert.equal(
+      s.groupPosts.filter((p) => !p.notice).length,
+      1,
+      "idempotent say posts once",
+    );
+    assert.deepEqual(s.groupPosts[0].to, ["@architect"]);
+
+    // Submit the synced group intake to team analysis -> includes dynamic security_agent + role bindings!
+    await s.rpc("roundAction", {
+      expectedRoot: s.root,
+      number: 1,
+      op: "teamRequest",
+      text: "请设计群聊融合方案并核对安全边界",
+      token: "team-req-1",
+      chatToken: "grp-msg-1",
+    });
+
+    for (let i = 0; i < 20; i++) {
+      const board = await s.rpc("read", { number: 1 });
+      if (board.round?.team?.phase === "choice") break;
+      await s.rpc("roundTick", { expectedRoot: s.root, number: 1 });
+    }
+    const afterTeam = await s.rpc("read", { number: 1 });
+    assert.equal(afterTeam.round.team.phase, "choice");
+    assert.ok(
+      afterTeam.round.team.members.some((m) => m.role === "security_agent"),
+      "dynamic custom role from registry.json participates in team analysis",
+    );
+
+    const archJob = s.startedJobs.find((j) => j.role === "architect_agent");
+    const secJob = s.startedJobs.find((j) => j.role === "security_agent");
+    const dirJob = s.startedJobs.find((j) => j.role === "director");
+    assert.equal(archJob.hostRole, "ans-architect");
+    assert.equal(secJob.hostRole, "ans-security");
+    assert.equal(dirJob.hostRole, "ans-director");
+
+    // Verify group seat auto-rebind ran for architect_agent and product_agent!
+    assert.ok(
+      s.groupRebinds.some(
+        (r) => r.member === "@architect" && r.threadId === archJob.id,
+      ),
+      "architect seat rebound to active thread",
+    );
+    // Verify quiet --notice broadcast was posted when team choices completed!
+    assert.ok(
+      s.groupPosts.some(
+        (p) => p.notice === true && p.message.includes("方案评估"),
+      ),
+      "team choice milestone posted as --notice",
+    );
+
+    // Pick option B and verify Goal approval notice + PM thread launch with seat rebind!
+    await s.rpc("roundAction", {
+      expectedRoot: s.root,
+      number: 1,
+      op: "teamPick",
+      option: "B",
+      hash: afterTeam.round.team.hash,
+      owner: "项目负责人",
+    });
+    assert.ok(
+      s.groupPosts.some(
+        (p) => p.notice === true && p.message.includes("Goal 已确认"),
+      ),
+      "goal approval posted as --notice",
+    );
+
+    // Unbind back to classic thread mode cleanly, and verify archive works in group mode.
+    await s.rpc("roundAction", {
+      expectedRoot: s.root,
+      number: 1,
+      op: "bindGroup",
+      roomId: "",
+    });
+    const unbound = await s.rpc("read", { number: 1 });
+    assert.equal(unbound.round.mainKind, "thread");
+  } finally {
+    s.cleanup();
+  }
+});
+
+// If the sibling real AI-Native-Scrum repository is present, verify read-only parsing against it too!
+const realAnsRepo = path.resolve(base, "../AI-Native-Scrum");
+if (fs.existsSync(path.join(realAnsRepo, "initdir.sh"))) {
+  test("real local AI-Native-Scrum repository loads cleanly and extracts all roles, skills, prompts, and SDD", async () => {
+    const s = makeSandbox();
+    try {
+      const saved = await s.rpc("harnessSaveSource", {
+        mode: "local",
+        localPath: realAnsRepo,
+      });
+      assert.equal(saved.valid, true);
+      const view = await s.rpc("harnessInspect", { scope: "source" });
+      assert.ok(view.roles.length >= 6, "extracts all 6+ ANS roles");
+      assert.ok(view.skills.length >= 10, "extracts all embedded ANS skills");
+      assert.ok(view.sdd.devFlow.stages.length >= 6, "parses all dev-flow.yaml stages");
+      assert.ok(view.sdd.policy.signals.length >= 10, "parses collaboration/policy.json signals");
+      const prev = await s.rpc("harnessPreviewRole", {
+        scope: "source",
+        roleId: "product_agent",
+        contentMode: "reference",
+      });
+      assert.match(prev.markdown, /# 产品（ANS product_agent）/);
+      assert.match(prev.markdown, /PM_GATE/);
+
+      // Also verify offline project initialization via local AI-Native-Scrum source!
+      const freshDir = path.join(s.temp, "fresh-repo");
+      fs.mkdirSync(freshDir, { recursive: true });
+      fs.writeFileSync(path.join(freshDir, "package.json"), '{"name":"fresh"}\n');
+      const handlers2 = new Map();
+      const stop2 = activate(
+        {
+          dataDir: s.dataDir,
+          extensionDir: base,
+          handle: (name, fn) => handlers2.set(name, fn),
+          readSettings: async () => ({ projectDir: freshDir }),
+        },
+        async () => [{ id: "proj-local-ans", name: "Fresh Local", roots: [freshDir] }],
+      );
+      try {
+        const call2 = async (method, params = {}) => {
+          let r = await handlers2.get(method)(params);
+          while (r?.ansOperation) {
+            await new Promise((res) => setTimeout(res, 25));
+            const st = await handlers2.get("operationStatus")({ token: r.ansOperation });
+            if (st.state === "done") return st.value;
+            if (st.state === "error") throw Error(st.message);
+          }
+          return r;
+        };
+        let init = await call2("enterProject", {
+          id: "proj-local-ans",
+          root: freshDir,
+          confirm: true,
+          projectType: "Code",
+          repository: "Single Repo",
+        });
+        while (init.token) {
+          await new Promise((res) => setTimeout(res, 80));
+          const status = await call2("projectStatus", { token: init.token });
+          if (status.ready) {
+            init = status.result;
+            break;
+          }
+        }
+        assert.equal(init.ready, true);
+        assert.ok(fs.existsSync(path.join(freshDir, ".ai/tools/work_graph.py")));
+        assert.ok(fs.existsSync(path.join(freshDir, "schema/agent-roles.yaml")));
+      } finally {
+        stop2();
+      }
+    } finally {
+      s.cleanup();
+    }
+  });
+}

@@ -126,7 +126,7 @@ export function backendClient(api, currentScope) {
     };
     checkScope();
     const write = ["enterProject", "commit"].includes(method) ||
-      (method === "roundAction" && !["chat", "sync"].includes(params.op));
+      (method === "roundAction" && !["chat", "sync", "listGroups"].includes(params.op));
     const identity = { ...params };
     // Form instances can mint different business tokens for the same human retry.
     // Keep proposal versions, source IDs, selections, project and round in the fingerprint.

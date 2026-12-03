@@ -1,4 +1,5 @@
 import {deskMode,deskState,deskNeedsPoll,deskView,receiptView,resolveCommand,legacyItem,legacyOption,relayFor,classify,needsAck,bindNativeQuestions} from "./decisions.mjs";
+import { readBindings, resolveRoleBinding, resolveSeatHandle } from "./harness.mjs";
 import { analysisCount, usageRows } from "./usage.mjs";
 import { readMeters } from "./meters.mjs";
 import { directDependencies, reviewCoverage } from "./coverage.mjs";
@@ -204,8 +205,96 @@ function reviewable(row, v, src) {
     cards.every((c) => c.accepted && !c.blockers.length)
   );
 }
+const isGroupMain = (r) => !!(r?.main?.kind === "group" && r?.main?.roomId);
+const hasMain = (r) => !!(r?.main?.thread || isGroupMain(r));
+const mainRef = (r) =>
+  isGroupMain(r) ? r.main.roomId : r?.main?.thread || "";
+const jobRoleId = (j) => {
+  if (j?.role) return j.role;
+  if (j?.kind === "pm") return "product_agent";
+  if (j?.kind === "architect") return "architect_agent";
+  if (j?.kind === "test") return "test_agent";
+  if (j?.kind === "director" || j?.kind === "synthesis") return "director";
+  return "";
+};
+async function postGroupNotice(src, r, host, text) {
+  const master = r?.[parent] || r;
+  if (
+    !isGroupMain(master) ||
+    master.main.autoNotice === false ||
+    typeof host.groupPost !== "function"
+  )
+    return false;
+  try {
+    await host.groupPost(src.root, master.main.roomId, {
+      message: ("[ANS 迭代 " + master.number + "] " + text).slice(0, 1950),
+      notice: true,
+    });
+    delete master.main.lastNoticeError;
+    return true;
+  } catch (e) {
+    master.main.lastNoticeError = String(e?.message || e).slice(0, 300);
+    return false;
+  }
+}
+async function rebindGroupSeat(src, r, j, host) {
+  const master = r?.[parent] || r;
+  if (
+    !j?.thread ||
+    !isGroupMain(master) ||
+    master.main.autoRebind === false ||
+    typeof host.groupRebind !== "function"
+  )
+    return;
+  const roleId = jobRoleId(j);
+  if (!roleId) return;
+  const seat = resolveSeatHandle(src, master, roleId);
+  if (!seat) return;
+  master.main.rebinds ??= {};
+  try {
+    await host.groupRebind(src.root, master.main.roomId, {
+      member: seat,
+      threadId: j.thread,
+      note: j.title,
+    });
+    master.main.rebinds[roleId] = {
+      seat,
+      threadId: j.thread,
+      title: j.title,
+      at: now(),
+    };
+  } catch (e) {
+    master.main.rebinds[roleId] = {
+      seat,
+      threadId: j.thread,
+      title: j.title,
+      at: now(),
+      error: String(e?.message || e).slice(0, 300),
+    };
+  }
+}
 async function launch(src, r, j, journal, host) {
   if (j.thread) return;
+  const roleId = jobRoleId(j);
+  if (roleId && !j.role) j.role = roleId;
+  if (roleId && !j.runtimeBound) {
+    const binding = resolveRoleBinding(src, roleId);
+    if (binding.hostRole) j.hostRole = binding.hostRole;
+    if (binding.harness) j.harness = binding.harness;
+    if (binding.model) j.model = binding.model;
+    if (binding.thinking) j.thinking = binding.thinking;
+    if (binding.worktree && j.kind === "build" && j.task) {
+      const iterNum = (r[parent] || r).number;
+      j.worktree =
+        "ans/iter-" +
+        iterNum +
+        "-" +
+        j.task.toLowerCase().replace(/[^a-z0-9-]+/g, "-") +
+        "-" +
+        j.requestId.slice(0, 6);
+    }
+    j.runtimeBound = true;
+  }
   firstAttempt(j,now());
   j.dispatching = true;
   save(src, r, journal); // Store the request ID and exact payload before calling the Host.
@@ -214,6 +303,7 @@ async function launch(src, r, j, journal, host) {
     j.status = "running";
     if (j.timingVersion) j.startedAt ||= now();
     delete j.error;
+    await rebindGroupSeat(src, r, j, host);
   } catch (e) {
     j.status = "dispatch-error";
     j.error = e.message;
@@ -222,10 +312,111 @@ async function launch(src, r, j, journal, host) {
   save(src, r, journal);
 }
 async function syncMain(src, r, journal, host) {
-  if (!r.main?.thread || r.archived) return conversation(src, r.number);
+  if (!hasMain(r) || r.archived) return conversation(src, r.number);
   const p = intakeRef(r.number),
     before = src.read(p),
     c = conversation(src, r.number);
+  if (isGroupMain(r)) {
+    if (typeof host.groupRead !== "function") return c;
+    const roomId = r.main.roomId;
+    let fromSeq = Math.max(1, (c.groupLastSeq || 0) + 1);
+    const turns = new Map(c.turns.map((t) => [t.turnNumber, t]));
+    let maxSeq = c.groupLastSeq || 0;
+    for (let page = 0; page < 5; page++) {
+      const snap = await host.groupRead(src.root, roomId, fromSeq, 200);
+      const msgs = Array.isArray(snap?.messages) ? snap.messages : [];
+      if (!msgs.length) break;
+      for (const m of msgs) {
+        const seq = Number(m.seq || 0);
+        if (!Number.isSafeInteger(seq) || seq < 1) continue;
+        if (seq > maxSeq) maxSeq = seq;
+        const role =
+          m.senderType === "user"
+            ? "user"
+            : m.senderType === "system"
+              ? "system"
+              : "agent";
+        const content = String(m.content || "");
+        const key = "G:" + r.number + ":" + seq;
+        const prior = turns
+          .get(seq)
+          ?.messages.find((row) => row.key === key && row.text === content);
+        const decision =
+          prior?.decision ||
+          (role === "user" ? classify(r, { role: "user", text: content }, seq) : null);
+        turns.set(seq, {
+          turnNumber: seq,
+          status: "completed",
+          messages: [
+            {
+              ...(decision ? { decision } : {}),
+              key,
+              seq,
+              role,
+              sender:
+                m.senderDisplayName ||
+                m.senderHandle ||
+                (role === "user" ? "你" : role === "system" ? "系统" : "成员"),
+              senderHandle: m.senderHandle || "",
+              text: content,
+              thread: m.senderThreadId || roomId,
+              service:
+                role === "system" ||
+                decision?.kind === "service" ||
+                (r.relays || []).some((x) => x.text === content),
+            },
+          ],
+        });
+      }
+      if (!snap?.hasMore || maxSeq < fromSeq) break;
+      fromSeq = maxSeq + 1;
+    }
+    c.groupLastSeq = maxSeq;
+    c.total = Math.max(c.total || 0, maxSeq);
+    c.turns = [...turns.values()].sort((a, b) => a.turnNumber - b.turnNumber);
+    const after = json(c);
+    const changes = after === before ? [] : [{ path: p, before, after }];
+    if (deskMode(r) === "decisions" && r.decisionDeskState?.pending?.length) {
+      const state = deskState(r),
+        old = digest([state.cursor, state.candidates]);
+      const last = c.turns.at(-1);
+      state.cursor = {
+        thread: "group:" + roomId,
+        turn: c.total,
+        item: last?.messages.at(-1)?.key || "",
+        turnId: "",
+      };
+      state.candidates ??= {};
+      for (const t of c.turns.filter((x) => x.turnNumber > (state.scannedTurn || 0)))
+        for (const m of t.messages) {
+          const d = m.decision;
+          if (
+            d?.kind === "candidate" &&
+            state.pending.some((p) => p.id === d.decisionId && p.version === d.version)
+          )
+            state.candidates[d.decisionId] = {
+              version: d.version,
+              option: d.option,
+              text: d.answer,
+              sourceId: m.key,
+              turn: t.turnNumber,
+            };
+          if (
+            d?.kind === "withdrawal" &&
+            state.candidates[d.decisionId]?.version === d.version
+          )
+            delete state.candidates[d.decisionId];
+        }
+      state.scannedTurn = c.total;
+      if (old !== digest([state.cursor, state.candidates])) {
+        save(src, r, journal, changes);
+        return c;
+      }
+    }
+    if (changes.length) commit(src, changes, journal);
+    return c;
+  }
+  if (!r.main?.thread) return c;
   // Re-read the last turn since a running turn can acquire its final response or a steering message.
   let from = Math.max(1, c.total), total = 0, boundCard = false, rewound = false;
   const turns = new Map(c.turns.map((t) => [t.turnNumber, t]));
@@ -399,7 +590,20 @@ function publicRound(src, r, v, child = false, shared = joined(r), at = Date.par
   return {
     number: r.number,
     phase: r.phase,
-    main: r.main?.thread || "",
+    main: isGroupMain(r) ? "group:" + r.main.roomId : r.main?.thread || "",
+    mainKind: r.main?.kind || "thread",
+    mainGroup: isGroupMain(r)
+      ? {
+          roomId: r.main.roomId,
+          roomTitle: r.main.roomTitle || "",
+          members: r.main.members || [],
+          autoNotice: r.main.autoNotice !== false,
+          autoRebind: r.main.autoRebind !== false,
+          seatMap: r.main.seatMap || {},
+          rebinds: r.main.rebinds || {},
+          lastNoticeError: r.main.lastNoticeError || "",
+        }
+      : null,
     mainError: r.main?.error || "",
     usage: child ? [] : usageRows(r,v.goals), usagePolicy:{reanalysisLimit:r.reanalysisLimit || 0},
     team:child?null:teamView(r,at), manager:r.manager||"", queue,
@@ -429,6 +633,9 @@ function publicRound(src, r, v, child = false, shared = joined(r), at = Date.par
     jobs: records.map(({job,view,active,goal}) => ({
       active,goal,
       key:job.key,kind:job.kind,title:job.title,task:job.task,thread:job.thread,status:job.status,...view,
+      ...(job.role ? {role:job.role} : {}),
+      ...(job.hostRole ? {hostRole:job.hostRole} : {}),
+      ...(job.worktree ? {worktree:job.worktree} : {}),
       ...(job.error !== undefined ? {error:job.error} : {}),
       ...(job.summary !== undefined ? {summary:job.summary} : {}),
       ...(job.evidence !== undefined ? {evidence:job.evidence} : {}),
@@ -590,6 +797,7 @@ function buildJobs(r, v, repairIds, submittedAt = r.buildSubmittedAt || null) {
       submittedAt,
     );
     if(r.buildDecisionReceipt && submittedAt===r.buildSubmittedAt) job.decisionReceipt=r.buildDecisionReceipt;
+    job.role = role;
     r.work[c.id] = job.key;
   }
   updateBuildReadiness(r,v);
@@ -735,6 +943,19 @@ export function roundService(host, extensionDir) {
         outcomes: {},
         relays: [],
       };
+      const projectBindings = readBindings(src);
+      if (projectBindings.groupChat?.defaultRoomId) {
+        r.main = {
+          kind: "group",
+          roomId: projectBindings.groupChat.defaultRoomId,
+          roomTitle: "",
+          members: [],
+          autoNotice: projectBindings.groupChat.autoNotice !== false,
+          autoRebind: projectBindings.groupChat.autoRebind !== false,
+          seatMap: { ...(projectBindings.groupChat.seatMap || {}) },
+          rebinds: {},
+        };
+      }
       if (prev?.retroAction)
         r.followUp = { ...prev.retroAction, from: prev.number, result: null };
       else if (prev?.followUp && !prev.followUp.result)
@@ -815,8 +1036,25 @@ export function roundService(host, extensionDir) {
     )
       throw Error("请选择具体 Goal 后操作。");
     async function ensureMain() {
+      if (isGroupMain(r)) {
+        if (!r.main.members?.length && typeof host.groupList === "function") {
+          try {
+            const listed = await host.groupList(src.root);
+            const found = listed?.rooms?.find((x) => x.roomId === r.main.roomId);
+            if (found) {
+              r.main.roomTitle = found.title || r.main.roomTitle || "";
+              r.main.members = found.members || [];
+              saveR();
+            }
+          } catch {
+            /* Keep existing group binding even if room list refresh fails. */
+          }
+        }
+        return;
+      }
       if (!r.main && !terminal(r.phase)) {
         r.main = {
+          kind: "thread",
           requestId: randomUUID(),
           title: "迭代 " + number + " · 主会话",
           prompt:
@@ -837,6 +1075,74 @@ export function roundService(host, extensionDir) {
         }
       }
     }
+    if (p.op === "listGroups") {
+      if (typeof host.groupList !== "function")
+        return { cliSupported: false, rooms: [] };
+      return host.groupList(src.root);
+    }
+    if (p.op === "bindGroup") {
+      if (terminal(r.phase)) throw Error("历史迭代不能切换主会话群聊。");
+      const roomId = String(p.roomId || "").trim();
+      if (!roomId) {
+        if (r.main?.kind === "group") {
+          r.main = r.main.previousThread
+            ? {
+                kind: "thread",
+                thread: r.main.previousThread,
+                guidanceVersion: 1,
+              }
+            : null;
+          saveR();
+        }
+        return { number, mainKind: r.main?.kind || "thread" };
+      }
+      if (
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+          roomId,
+        )
+      )
+        throw Error("群聊编号格式无效：" + roomId);
+      let roomTitle = String(p.roomTitle || "").trim();
+      let members = Array.isArray(p.members) ? p.members : [];
+      if (typeof host.groupList === "function") {
+        try {
+          const listed = await host.groupList(src.root);
+          const found = listed?.rooms?.find((x) => x.roomId === roomId);
+          if (found) {
+            roomTitle = found.title || roomTitle;
+            members = found.members || members;
+          }
+        } catch {
+          /* Allow binding with explicit roomId even if listing fails. */
+        }
+      }
+      const prevThread =
+        r.main?.kind === "group" ? r.main.previousThread || "" : r.main?.thread || "";
+      const projectBindings = readBindings(src);
+      r.main = {
+        kind: "group",
+        roomId,
+        roomTitle: roomTitle || "迭代群聊",
+        members,
+        autoNotice:
+          p.autoNotice !== undefined
+            ? !!p.autoNotice
+            : projectBindings.groupChat?.autoNotice !== false,
+        autoRebind:
+          p.autoRebind !== undefined
+            ? !!p.autoRebind
+            : projectBindings.groupChat?.autoRebind !== false,
+        seatMap:
+          p.seatMap && typeof p.seatMap === "object"
+            ? p.seatMap
+            : { ...(projectBindings.groupChat?.seatMap || {}) },
+        rebinds: r.main?.rebinds || {},
+        ...(prevThread ? { previousThread: prevThread } : {}),
+      };
+      saveR();
+      await readMain();
+      return { number, mainKind: "group", roomId, roomTitle: r.main.roomTitle };
+    }
     if (p.op === "enableDecisions") {
       if (terminal(r.phase)) throw Error("历史迭代不能切换会话模式。");
       deskState(r).mode="decisions";
@@ -847,10 +1153,23 @@ export function roundService(host, extensionDir) {
       const c = r.archived ? conversation(src, number) : await readMain();
       return {
         thread: r.main?.thread || "",
+        mainKind: r.main?.kind || "thread",
+        group: isGroupMain(r)
+          ? {
+              roomId: r.main.roomId,
+              roomTitle: r.main.roomTitle || "",
+              members: r.main.members || [],
+              autoNotice: r.main.autoNotice !== false,
+              autoRebind: r.main.autoRebind !== false,
+              seatMap: r.main.seatMap || {},
+              rebinds: r.main.rebinds || {},
+              lastNoticeError: r.main.lastNoticeError || "",
+            }
+          : null,
         archived: !!r.archived,
         total: c.total,
         nextAction: nextAction(r, replySuggestions(r, c)),
-        guidanceBound: r.main?.guidanceVersion === 1,
+        guidanceBound: isGroupMain(r) ? true : r.main?.guidanceVersion === 1,
         panelDecisions: c.decisions || [],
         decisionDesk:deskView(src.root,r,publicRound(src,r,v),v),
         turns: c.turns.slice(-100),
@@ -864,7 +1183,16 @@ export function roundService(host, extensionDir) {
     if (p.op === "archive") {
       phase(r, "closed", "rolled");
       if (r.archived) return { number };
-      if (!r.main?.thread) throw Error("本轮没有主会话可归档。");
+      if (!hasMain(r)) throw Error("本轮没有主会话可归档。");
+      if (isGroupMain(r)) {
+        await readMain();
+        if (r.main.previousThread)
+          await host.archive(src.root, r.main.previousThread);
+        r.archived = now();
+        delete r.archivePending;
+        saveR();
+        return { number };
+      }
       if (!r.archivePending) {
         const c = await readMain();
         if (c.turns.at(-1)?.status === "running")
@@ -880,6 +1208,7 @@ export function roundService(host, extensionDir) {
     }
     if (terminal(r.phase)) throw Error("历史迭代只读。");
     if (p.op === "nativeGuidance") {
+      if (isGroupMain(r)) return { number };
       if (!r.main?.thread) throw Error("先进入本轮主会话。");
       if (r.main.guidanceVersion === 1) return { number };
       const c = await readMain(),
@@ -1003,7 +1332,8 @@ export function roundService(host, extensionDir) {
         if (intakeId && !existing) throw Error("这条已有 Intake 的来源已变化，请刷新。");
         const original = existing?.text || supplied || draft?.outcome || team.packet.request;
         const fromChat = p.chatToken ? r.sends?.[p.chatToken] : null;
-        const utterance = existing || (fromChat && records.find(i => i.thread === r.main.thread && i.turn > fromChat.after && i.text === supplied));
+        const mainId = mainRef(r);
+        const utterance = existing || (fromChat && records.find(i => i.thread === mainId && i.turn > fromChat.after && i.text === supplied));
         if (p.chatToken && !utterance) throw Error("主会话发言尚未同步，可重试本次提交。");
         const base = revise && p.option ? team.result.options.find(o => o.id === p.option) : null;
         if (revise && p.option && !base) throw Error("原方案编号不存在。");
@@ -1014,7 +1344,7 @@ export function roundService(host, extensionDir) {
         const allRecords = [...records];
         let transcriptChange = [];
         if (source && !utterance) {
-          const entry = { id: source, text: supplied, kind: "request", thread: r.main.thread, turn: 0, source: file, at: now(), by: "项目管理者" };
+          const entry = { id: source, text: supplied, kind: "request", thread: mainId, turn: 0, source: file, at: now(), by: "项目管理者" };
           (transcript.decisions ??= []).push(entry);
           allRecords.push(entry);
           transcriptChange = [{ path: file, before, after: json(transcript) }];
@@ -1080,7 +1410,7 @@ export function roundService(host, extensionDir) {
         hash: goalStamp(r, src, v) };
     }
     if (p.op === "say") {
-      if (!r.main?.thread) throw Error("先进入本轮主会话。");
+      if (!hasMain(r)) throw Error("先进入本轮主会话。");
       const msg = text(p.text, "发言", 60000),
         token = text(p.token, "消息编号", 100);
       const c = await readMain();
@@ -1098,6 +1428,26 @@ export function roundService(host, extensionDir) {
         )
           return { number };
         throw Error("上次发送结果待核对，请刷新主会话后检查原消息。");
+      }
+      if (isGroupMain(r)) {
+        if (typeof host.groupPost !== "function")
+          throw Error("当前 Host 暂不支持向群聊发言。");
+        const to = Array.isArray(p.to)
+          ? p.to.map((x) => String(x || "").trim()).filter(Boolean)
+          : [];
+        r.sends[token] = { text: msg, after: c.groupLastSeq || c.total || 0, to };
+        saveR();
+        try {
+          await host.groupPost(src.root, r.main.roomId, { message: msg, to });
+        } catch (e) {
+          delete r.sends[token];
+          saveR();
+          throw e;
+        }
+        r.sends[token].done = true;
+        saveR();
+        await readMain();
+        return { number };
       }
       if (c.turns.at(-1)?.status === "running")
         throw Error("主会话正在回复，请稍后发送。");
@@ -1434,7 +1784,11 @@ export function roundService(host, extensionDir) {
         relays: [],
         plan: [],
         stories: [],
-        main: r.main?.thread ? { thread: r.main.thread } : null,
+        main: isGroupMain(r)
+          ? { kind: "group", roomId: r.main.roomId }
+          : r.main?.thread
+            ? { thread: r.main.thread }
+            : null,
         approvedGoal: { by: owner, at: now(), ref: reason, source: g, ...(iterationPlan ? { iterationPlan } : {}) },
       };
       for (const t of carried)
@@ -1463,6 +1817,12 @@ export function roundService(host, extensionDir) {
           id,
         ]);
       saveDecision(pack.changes);
+      await postGroupNotice(
+        src,
+        r,
+        host,
+        "Goal 已确认：" + id + " · " + g.title + "（负责人：" + owner + "），开始拆解 Story / Task。",
+      );
       return { number, goal: id };
     }
     if (p.op === "refineCarry") {
@@ -1773,6 +2133,14 @@ export function roundService(host, extensionDir) {
         signature: scope.signature,
       };
       saveDecision(pack.changes);
+      await postGroupNotice(
+        src,
+        r,
+        host,
+        "已启动构建，共纳入 " +
+          scope.rows.filter((x) => x.include).length +
+          " 项任务。",
+      );
       return { number };
     }
     if (p.op === "test") {
@@ -1811,6 +2179,12 @@ export function roundService(host, extensionDir) {
       r.current = j.key;
       r.phase = "test";
       saveDecision();
+      await postGroupNotice(
+        src,
+        r,
+        host,
+        "已启动独立回归测试（第 " + r.testAttempt + " 轮），目标：" + ids.join("、"),
+      );
       return { number };
     }
     if (p.op === "review") {
@@ -1852,6 +2226,12 @@ export function roundService(host, extensionDir) {
         r.phase = "build";
       }
       saveDecision(proofChecks);
+      await postGroupNotice(
+        src,
+        r,
+        host,
+        "人工 Review 已记录：" + row.id + " -> " + p.decision,
+      );
       return { number };
     }
     if (p.op === "finish") {
@@ -1882,6 +2262,7 @@ export function roundService(host, extensionDir) {
       r.ended = now();
       r.history = snapshot(taskSet(joined(r), v));
       saveR();
+      await postGroupNotice(src, r, host, "本轮迭代已结束。");
       return { number };
     }
     if (p.op === "retry") {
@@ -1982,7 +2363,7 @@ export function roundService(host, extensionDir) {
       const relay = r.relays.find(
         (x) => x.state === "queued" || x.state === "sending",
       );
-      if (!relay || !r.main?.thread) return;
+      if (!relay || !hasMain(r)) return;
       try {
         const c = await syncMain(src, r, journal, host);
         if (
@@ -1992,11 +2373,21 @@ export function roundService(host, extensionDir) {
           saveR();
           return;
         }
-        if (c.turns.at(-1)?.status === "running" || relay.state === "sending")
+        if (
+          (!isGroupMain(r) && c.turns.at(-1)?.status === "running") ||
+          relay.state === "sending"
+        )
           return;
         relay.state = "sending";
         saveR();
-        await host.send(src.root, r.main.thread, relay.text);
+        if (isGroupMain(r)) {
+          await host.groupPost(src.root, r.main.roomId, {
+            message: relay.text,
+            notice: true,
+          });
+        } else {
+          await host.send(src.root, r.main.thread, relay.text);
+        }
         relay.state = "sent";
         saveR();
       } catch (e) {
@@ -2181,7 +2572,21 @@ export function roundService(host, extensionDir) {
       delete j.waitingFor;
       if (j.kind === "build") updateBuildReadiness(r,v);
       saveR(extra);
-      if (j.kind === "build") return {number:r.number, completedTask:j.task, completedKey:j.key};
+      if (j.kind === "build") {
+        await postGroupNotice(
+          src,
+          r,
+          host,
+          "任务交付完成：" + j.task + "（" + (j.summary || "已提交证据").slice(0, 120) + "）",
+        );
+        return {number:r.number, completedTask:j.task, completedKey:j.key};
+      }
+      if (j.kind === "test") {
+        const summary = (r.regression || [])
+          .map((row) => row.id + ":" + row.result)
+          .join("，");
+        await postGroupNotice(src, r, host, "独立回归完成：" + summary);
+      }
     } catch (e) {
       const parentRound = get(src, r.number);
       const saved = r[parent] ? laneOf(parentRound, r.goals[0]) : parentRound;
@@ -2198,7 +2603,7 @@ export function roundService(host, extensionDir) {
     if(digest(pending)!==digest(state.pending||[])) {state.pending=pending;save(src,r,journal);}
     const log=await syncMain(src,r,journal,host);
     const deliveries=state.deliveries??={};
-    const seen = d => log.turns.some(t=>t.turnNumber>d.after && t.messages.some(m=>m.role==="user" && m.text===d.text));
+    const seen = d => log.turns.some(t=>t.turnNumber>d.after && t.messages.some(m=>(m.role==="user" || (isGroupMain(r) && m.role==="system")) && m.text===d.text));
     let changed=false;
     function received(d) {
       d.state="sent"; d.sentAt=now(); changed=true;
@@ -2222,12 +2627,20 @@ export function roundService(host, extensionDir) {
       const d=deliveries[key];
       return !d || d.state==="queued" || (d.state==="sending" && Date.now()-Date.parse(d.at)>90000 && d.attempts<2);
     });
-    if(!selected || log.turns.at(-1)?.status==="running") { if(changed)save(src,r,journal);return; }
+    if(!selected || (!isGroupMain(r) && log.turns.at(-1)?.status==="running")) { if(changed)save(src,r,journal);return; }
     const [key,card]=selected;
     const d=deliveries[key]??={...card,after:log.total,attempts:0};
     d.state="sending";d.at=now();d.attempts++;
     save(src,r,journal);
-    try {await host.send(src.root,r.main.thread,d.text);received(d);delete d.error;}
+    try {
+      if (isGroupMain(r)) {
+        if (typeof host.groupPost !== "function") throw Error("当前 Host 暂不支持群聊通知。");
+        await host.groupPost(src.root, r.main.roomId, { message: d.text, notice: true });
+      } else {
+        await host.send(src.root, r.main.thread, d.text);
+      }
+      received(d);delete d.error;
+    }
     catch(e){d.error=String(e.message||e);if(/THREAD_BUSY/.test(d.error))d.state="queued";}
     save(src,r,journal);
   }
@@ -2263,7 +2676,18 @@ export function roundService(host, extensionDir) {
       return;
     }
     if (current) return tick(src, current, journal);
-    else await advanceTeam(src, r, host, { setJob, save: () => save(src, r, journal), launch: j => launch(src, r, j, journal, host) });
+    else {
+      const prevTeamPhase = r.team?.phase;
+      await advanceTeam(src, r, host, { setJob, save: () => save(src, r, journal), launch: j => launch(src, r, j, journal, host) });
+      if (prevTeamPhase !== "choice" && r.team?.phase === "choice") {
+        await postGroupNotice(
+          src,
+          r,
+          host,
+          "团队已完成方案评估（第 " + r.team.revision + " 版），请前往工作台决策卡对比三个方案。",
+        );
+      }
+    }
   }
   // This is a targeted scheduling hint. Recheck the same committed run and all live
   // prerequisites in the single writer queue. Ordinary polling also covers a lost hint.

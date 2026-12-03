@@ -4,9 +4,9 @@ import path from "node:path";
 import { randomUUID, createHash } from "node:crypto";
 import { Worker } from "node:worker_threads";
 
-const methods = ["projects", "inspectProject", "enterProject", "projectStatus", "roundAction", "roundTick", "read", "preview", "retro", "commit"];
-const projectMethods = new Set(["read", "roundAction", "roundTick", "preview", "retro", "commit"]);
-const readMethods = new Set(["read", "projects", "inspectProject"]);
+const methods = ["projects", "inspectProject", "enterProject", "projectStatus", "roundAction", "roundTick", "read", "preview", "retro", "commit", "harnessInspect", "harnessSaveSource", "harnessSaveBindings", "harnessPreviewRole", "harnessImportRole", "groupList"];
+const projectMethods = new Set(["read", "roundAction", "roundTick", "preview", "retro", "commit", "harnessSaveBindings"]);
+const readMethods = new Set(["read", "projects", "inspectProject", "harnessInspect", "harnessPreviewRole", "groupList"]);
 const uuid = /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i;
 const message = err => String(err?.message || err || "操作未完成").slice(0, 3000);
 const digest = value => createHash("sha256").update(JSON.stringify(value, (_key, item) =>
@@ -76,8 +76,12 @@ export function activate(ctx, discover, host) {
           if (m.method === "readSettings") value = await readSettings();
           else if (m.method === "stableRead" && readOnly) value = await writer.call("__readStable", m.args[0], m.args[1]);
           else if (m.method === "discover" && discover) value = await discover();
-          else if (host && ["start","send","messages","result","archive"].includes(m.method))
-            value = await host[m.method](...m.args);
+          else if (host && ["start","send","messages","result","archive","groupList","groupRead","groupPost","groupRebind"].includes(m.method)) {
+            if (typeof host[m.method] !== "function") {
+              if (m.method === "groupList") value = { cliSupported: false, rooms: [] };
+              else throw Error("当前 Host 替身未实现 " + m.method + "。");
+            } else value = await host[m.method](...m.args);
+          }
           else throw Error("未知的后台操作。");
           if (!closing) child.postMessage({type:"bridgeReply", id:m.id, value});
         } catch (e) {
@@ -179,7 +183,7 @@ export function activate(ctx, discover, host) {
     return {state:"done",value:JSON.parse(op.json)};
   }
   function durable(action, p) {
-    return action === "enterProject" || action === "commit" || (action === "roundAction" && !["chat","sync"].includes(p.op));
+    return action === "enterProject" || action === "commit" || (action === "roundAction" && !["chat","sync","listGroups"].includes(p.op));
   }
   async function run(op, action, params, signature, lookupOnly = false) {
     try {

@@ -5,8 +5,9 @@ import { promisify } from "node:util";
 const runFile = promisify(execFile);
 import { randomUUID } from "node:crypto";
 import { hash, block, disk } from "./project.mjs";
+import { getAnsSource, validateLocalAnsRepo, DEFAULT_ANS_REVISION } from "./harness.mjs";
 
-const revision = "78be107c2a6b271c48d37d7cb8a12c3655dc3f2b";
+const revision = DEFAULT_ANS_REVISION;
 const sources = {
   "initdir.sh":
     "341afdc65edf3deb8e8a8cdffd1ea172e3ee77c25bfc67e1b1a7bac9ea82f44f",
@@ -95,6 +96,45 @@ export function inspect(project, root) {
 }
 
 async function downloadKit(data) {
+  const source = getAnsSource(data);
+  if (source.mode === "local") {
+    return validateLocalAnsRepo(source.localPath);
+  }
+  if (source.mode === "remote") {
+    const cache = file(
+      data,
+      "ans-remote-" + hash(source.repo + "@" + source.ref).slice(0, 16),
+    );
+    fs.mkdirSync(cache, { recursive: true });
+    for (const name of Object.keys(sources)) {
+      const target = file(cache, name);
+      const { stdout: bytes } = await runFile(
+        "curl",
+        [
+          "--fail",
+          "--silent",
+          "--show-error",
+          "--location",
+          "--proto",
+          "=https",
+          "--max-time",
+          "18",
+          "https://raw.githubusercontent.com/" +
+            source.repo +
+            "/" +
+            source.ref +
+            "/" +
+            name,
+        ],
+        { maxBuffer: 4_000_000, encoding: "buffer" },
+      );
+      if (!bytes.length) throw Error("远程初始化文件为空：" + name);
+      const tmp = target + "." + randomUUID();
+      fs.writeFileSync(tmp, bytes, { flag: "wx" });
+      fs.renameSync(tmp, target);
+    }
+    return cache;
+  }
   const cache = file(data, "ans-" + revision);
   fs.mkdirSync(cache, { recursive: true });
   for (const [name, digest] of Object.entries(sources)) {

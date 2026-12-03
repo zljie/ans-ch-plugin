@@ -4,6 +4,7 @@ import { disk, hash } from "./project.mjs";
 import { atomic } from "./transaction.mjs";
 import { readMeters } from "./meters.mjs";
 import { codexRequest } from "./catalog.mjs";
+import { readStoredGroupRooms, readStoredGroupMessages } from "./harness.mjs";
 function cli(args, input, root) {
   return new Promise((resolve, reject) => {
     const env = { ...process.env };
@@ -76,10 +77,14 @@ export const nativeThreads = {
     const opts = [
       "delegate",
       "start",
-      "--harness",
-      "codex",
+      ...(job.hostRole
+        ? ["--role", job.hostRole, ...(job.harness ? ["--harness", job.harness] : [])]
+        : ["--harness", job.harness || "codex"]),
+      ...(job.model ? ["--model", job.model] : []),
+      ...(job.thinking ? ["--thinking", job.thinking] : []),
       "--cwd",
       root,
+      ...(job.worktree ? ["--worktree", job.worktree] : []),
       "--task-name",
       job.title,
       "--task-file",
@@ -157,6 +162,114 @@ export const nativeThreads = {
   },
   send: (root, id, text) =>
     cli(["thread", "send", id, "--message-file", "-"], text, root),
+  async groupList(root, threadId = "") {
+    const args = ["group", "list", ...(threadId ? ["--thread", threadId] : [])];
+    try {
+      const res = await cli(args, null, root);
+      const rawRooms = Array.isArray(res?.rooms)
+        ? res.rooms
+        : Array.isArray(res)
+          ? res
+          : [];
+      const storedById = new Map(
+        readStoredGroupRooms().map((r) => [r.roomId, r]),
+      );
+      const rooms = rawRooms.map((item) => {
+        const roomId = item.roomId || item.room?.roomId || "";
+        const stored = storedById.get(roomId);
+        return {
+          roomId,
+          title: item.title || item.room?.title || stored?.title || "未命名群聊",
+          defaultCwd: item.defaultCwd || stored?.defaultCwd || "",
+          lastSeq: Number(item.lastSeq ?? stored?.lastSeq ?? 0),
+          updatedAt: item.updatedAt || stored?.updatedAt || "",
+          members: item.members || stored?.members || [],
+        };
+      });
+      return { cliSupported: true, rooms };
+    } catch (err) {
+      if (/unknown command ['"]?group['"]?/i.test(err.message)) {
+        return {
+          cliSupported: false,
+          cliNotice:
+            "当前本机 CodexHost CLI 尚未开放 group 子命令，以下为本地只读发现的群聊；升级 CodexHost 后即可启用群聊发言与自动换绑。",
+          rooms: readStoredGroupRooms(),
+        };
+      }
+      throw err;
+    }
+  },
+  async groupRead(root, roomId, fromSeq = 1, limit = 100) {
+    const args = [
+      "group",
+      "read",
+      roomId,
+      "--from",
+      String(Math.max(1, fromSeq)),
+      "--limit",
+      String(Math.max(1, Math.min(200, limit))),
+    ];
+    try {
+      const res = await cli(args, null, root);
+      return {
+        roomId: res.roomId || roomId,
+        messages: Array.isArray(res.messages) ? res.messages : [],
+        hasMore: !!res.hasMore,
+      };
+    } catch (err) {
+      if (/unknown command ['"]?group['"]?/i.test(err.message)) {
+        return readStoredGroupMessages(roomId, fromSeq, limit);
+      }
+      throw err;
+    }
+  },
+  async groupPost(root, roomId, { message, to = [], notice = false }) {
+    const args = ["group", "post", roomId];
+    if (notice) {
+      args.push("--notice");
+    } else {
+      for (const handle of to || []) {
+        const clean = String(handle || "").trim();
+        if (clean) args.push("--to", clean.startsWith("@") ? clean : "@" + clean);
+      }
+    }
+    args.push("--message-file", "-");
+    try {
+      return await cli(args, message, root);
+    } catch (err) {
+      if (/unknown command ['"]?group['"]?/i.test(err.message)) {
+        throw Error(
+          "当前本机 CodexHost CLI 尚未开放 `codexhost group post`，请升级 CodexHost 后在群聊发言。",
+        );
+      }
+      throw err;
+    }
+  },
+  async groupRebind(root, roomId, { member, threadId, redeliverFrom, note }) {
+    const args = [
+      "group",
+      "member",
+      "rebind",
+      roomId,
+      "--member",
+      member,
+      "--thread",
+      threadId,
+    ];
+    if (Number.isSafeInteger(redeliverFrom) && redeliverFrom >= 1)
+      args.push("--redeliver-from", String(redeliverFrom));
+    if (note) args.push("--note", String(note).slice(0, 200));
+    try {
+      return await cli(args, null, root);
+    } catch (err) {
+      if (/unknown command ['"]?group['"]?/i.test(err.message)) {
+        throw Error(
+          "当前本机 CodexHost CLI 尚未开放 `codexhost group member rebind`，请升级 CodexHost 后启用自动席位换绑。",
+        );
+      }
+      throw err;
+    }
+  },
   archive: (root, id) =>
     codexRequest(async (request) => {
       try {

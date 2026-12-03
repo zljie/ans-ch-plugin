@@ -28,17 +28,24 @@ export function checkContractReply(obj) {
   return obj;
 }
 
+export function teamRoleName(role) {
+  return teamRoles[role] || role;
+}
 export function advisers(src) {
   const raw = src.read("schema/collaboration/registry.json");
   if (!raw) return Object.keys(teamRoles);
   const config = JSON.parse(raw).roles;
   if (!config || typeof config !== "object") throw Error("ANS 岗位注册表缺少 roles。");
-  return Object.keys(teamRoles).filter(role => config[role]?.enabled === true);
+  const known = Object.keys(teamRoles).filter(role => config[role]?.enabled === true);
+  const extra = Object.keys(config).filter(role => !Object.hasOwn(teamRoles, role) && config[role]?.enabled === true);
+  return [...known, ...extra];
 }
 
 export function brief(role, packet) {
-  return rules + (packet.approvedContract ? "\n" + contractRule : "") + "\n你是" + teamRoles[role] + "子 Agent，参考项目内现有的 .codex/agents/" + role
-    + ".toml。" + briefs[role] + "。给导演具体依据和候选路线。如本专业没有改动，请说明判断依据。每个字段不超过 300 字。返回 "
+  const roleLabel = teamRoleName(role);
+  const roleBrief = briefs[role] || "按项目内角色契约分析专业影响、风险边界与可验证验收条件";
+  return rules + (packet.approvedContract ? "\n" + contractRule : "") + "\n你是" + roleLabel + "子 Agent，参考项目内现有的 .codex/agents/" + role
+    + ".toml 或 schema/collaboration/registry.json 中的角色契约。" + roleBrief + "。给导演具体依据和候选路线。如本专业没有改动，请说明判断依据。每个字段不超过 300 字。返回 "
     + '{"finding":"分析结论","advice":"具体建议或取舍","check":"可验证的条件"}。\n' + JSON.stringify(packet);
 }
 
@@ -133,7 +140,7 @@ export function teamView(r,at = Date.now()) {
   const t = r.team;
   if (!t) return null;
   const rows = t.members.map(({ role, key }) => ({
-    role, name: teamRoles[role], ...jobView(r.jobs[key],at), report: r.jobs[key].report || null,
+    role, name: teamRoleName(role), ...jobView(r.jobs[key],at), report: r.jobs[key].report || null,
   }));
   const d = r.jobs[t.director];
   return {
@@ -174,7 +181,8 @@ export function queueTeam(r, packet, roles, setJob, contextStamp) {
   }
   const revision = (prior?.revision || 0) + 1;
   const members = roles.map(role => {
-    const job=setJob(r,"adviser","方案 "+revision+" · "+teamRoles[role],brief(role,packet),"",r.main.thread,packet.submittedAt||null);
+    const job=setJob(r,"adviser","方案 "+revision+" · "+teamRoleName(role),brief(role,packet),"",r.main?.thread || "",packet.submittedAt||null);
+    job.role = role;
     if (packet.decisionReceipt) job.decisionReceipt=packet.decisionReceipt;
     return {role,key:job.key};
   });
@@ -230,7 +238,9 @@ export async function advanceTeam(src, r, host, { save, launch, setJob }) {
     job.finished = new Date().toISOString();
     if (member && t.members.every(m => r.jobs[m.key].status === "done")) {
       const reports = t.members.map(({ role, key }) => ({ role, thread: r.jobs[key].thread, ...r.jobs[key].report }));
-      t.director = setJob(r, "synthesis", "方案 " + t.revision + " · 导演汇总", synthesis(t.packet, reports), "", r.main.thread).key;
+      const dirJob = setJob(r, "synthesis", "方案 " + t.revision + " · 导演汇总", synthesis(t.packet, reports), "", r.main?.thread || "");
+      dirJob.role = "director";
+      t.director = dirJob.key;
       t.phase = "synthesis";
     }
   } catch (error) {

@@ -9,6 +9,13 @@ import { preview, retro } from "./planning.mjs";
 import { nativeThreads } from "./threads.mjs";
 import { roundService, roundView, automatic } from "./rounds.mjs";
 import { atomic, commit, recover, transactionVersion } from "./transaction.mjs";
+import {
+  inspectHarness,
+  saveAnsSource,
+  saveBindings,
+  previewImportRole,
+  importHostRole,
+} from "./harness.mjs";
 export function startEngine(ctx, discover = listProjects, host = nativeThreads, readOnly = false) {
   let catalog = null,
     catalogTime = 0;
@@ -37,6 +44,41 @@ export function startEngine(ctx, discover = listProjects, host = nativeThreads, 
   let tail = Promise.resolve();
   async function handle(action, params = {}, boundDir, submittedAt, operationId) {
     if (action === "projects") return projects(true);
+    if (action === "harnessSaveSource") {
+      return saveAnsSource(ctx.dataDir, params);
+    }
+    if (
+      action === "harnessInspect" ||
+      action === "harnessPreviewRole" ||
+      action === "harnessImportRole" ||
+      action === "groupList"
+    ) {
+      const dir =
+        boundDir ?? String((await ctx.readSettings()).projectDir || "").trim();
+      let src = null;
+      if (dir) {
+        try {
+          src = disk(dir);
+        } catch {
+          src = null;
+        }
+      }
+      if (action === "groupList") {
+        const cwd = src?.root || process.cwd();
+        return typeof host.groupList === "function"
+          ? host.groupList(cwd, params.threadId || "")
+          : { cliSupported: false, rooms: [] };
+      }
+      if (action === "harnessInspect")
+        return inspectHarness(src, ctx.dataDir, params.scope || "auto");
+      if (action === "harnessPreviewRole")
+        return previewImportRole(src, ctx.dataDir, params);
+      const journal = src
+        ? path.join(ctx.dataDir, "kickoff-" + hash(src.root).slice(0, 20) + ".pending")
+        : null;
+      if (src && journal) recover(src, journal);
+      return importHostRole(src, ctx.dataDir, params, journal);
+    }
     if (action === "projectStatus") {
       const job = jobs.get(params.token);
       if (!job) throw Error("接入状态已失效，请重新选择项目。");
@@ -112,13 +154,16 @@ export function startEngine(ctx, discover = listProjects, host = nativeThreads, 
       throw Error("当前项目已切换，请重新打开操作。");
     if (!src.writeable)
       throw Error("写入需要连接含 .ai/tools/work_graph.py 的可信 ANS 项目。");
+    if (action === "harnessSaveBindings") {
+      return saveBindings(src, params, journal);
+    }
     if (action === "roundAction") {
       if (
         [
           "open",
           "plan",
           "approveGoals",
-          "enableDecisions","resolveDecision","question","applyReply","approveOne","teamRequest","teamRevise","teamRetry","teamPick",
+          "enableDecisions","bindGroup","resolveDecision","question","applyReply","approveOne","teamRequest","teamRevise","teamRetry","teamPick",
           "refineCarry",
           "build",
           "test",
@@ -174,6 +219,12 @@ export function startEngine(ctx, discover = listProjects, host = nativeThreads, 
     "preview",
     "retro",
     "commit",
+    "harnessInspect",
+    "harnessSaveSource",
+    "harnessSaveBindings",
+    "harnessPreviewRole",
+    "harnessImportRole",
+    "groupList",
   ])
     ctx.handle(action, (params, dir, submittedAt, operationId) => new Promise((resolve,reject) => {
       enqueue(async () => {

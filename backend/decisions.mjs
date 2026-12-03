@@ -39,7 +39,11 @@ export function decisionItems(root, r, view, v) {
     basis,
   ) => {
     const id = "D-" + digest([root, r.number, kind, lane, anchor]).slice(0, 22);
-    const version = digest([id, r.main?.thread || "", basis, options]);
+    const mainAnchor =
+      r.main?.kind === "group" && r.main?.roomId
+        ? "group:" + r.main.roomId
+        : r.main?.thread || "";
+    const version = digest([id, mainAnchor, basis, options]);
     const candidate = r.decisionDeskState?.candidates?.[id];
     const delivery = r.decisionDeskState?.deliveries?.[id + "@" + version];
     items.push({
@@ -401,8 +405,12 @@ export function legacyOption(p) {
 }
 const markerFor = (id, version) => "[ANS 决策 " + id + "@" + version + "]";
 export function deskNeedsPoll(r) {
+  const hasSession = !!(
+    r?.main?.thread ||
+    (r?.main?.kind === "group" && r?.main?.roomId)
+  );
   if (
-    !r?.main?.thread ||
+    !hasSession ||
     r.archived ||
     deskMode(r) !== "decisions" ||
     closed(r)

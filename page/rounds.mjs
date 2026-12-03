@@ -244,28 +244,113 @@ export function roundPanel(
       offerTeam ? "" : "primary",
     );
     const intro = el("div", { class: "chat-intro" }),
+      mentionsBar = el("div", { class: "chips chat-mentions" }),
+      selectedMentions = new Set(),
       compose = el(
         "div",
         { class: "chat-compose" },
+        mentionsBar,
         input,
         el("footer", {}, chatOnly, offerTeam && send),
       );
+    let activeGroup = null;
+    async function pickGroupRoom() {
+      const { d: gd, content: gc } = dialog(shell, "绑定迭代 " + n + " 主会话群聊");
+      const gNote = el("p", { role: "status" }, "正在读取 CodexHost 群聊列表…");
+      gc.append(gNote);
+      try {
+        const listed = await request("listGroups");
+        if (!gd.open) return;
+        const rooms = listed?.rooms || [];
+        const sel = el(
+          "select",
+          { "aria-label": "选择 CodexHost 群聊" },
+          el("option", { value: "" }, "使用经典单线程主会话（不绑定群聊）"),
+          rooms.map((room) =>
+            el(
+              "option",
+              { value: room.roomId, selected: activeGroup?.roomId === room.roomId },
+              room.title +
+                " · " +
+                (room.members?.length || 0) +
+                " 成员（" +
+                room.roomId.slice(0, 8) +
+                "）",
+            ),
+          ),
+        );
+        const manualInput = el("input", {
+          value: activeGroup?.roomId || "",
+          placeholder: "或直接粘贴群聊 UUID（若列表为空）",
+        });
+        sel.onchange = () => {
+          manualInput.value = sel.value;
+        };
+        const noticeBox = el("input", {
+          type: "checkbox",
+          checked: activeGroup ? activeGroup.autoNotice !== false : true,
+        });
+        const rebindBox = el("input", {
+          type: "checkbox",
+          checked: activeGroup ? activeGroup.autoRebind !== false : true,
+        });
+        const applyBtn = btn(
+          "确认应用主会话模式",
+          async () => {
+            applyBtn.disabled = true;
+            try {
+              const targetId = manualInput.value.trim();
+              const chosen = rooms.find((x) => x.roomId === targetId);
+              await request("bindGroup", {
+                roomId: targetId,
+                roomTitle: chosen?.title || "",
+                members: chosen?.members || [],
+                autoNotice: noticeBox.checked,
+                autoRebind: rebindBox.checked,
+              });
+              selectedMentions.clear();
+              gd.close();
+              await read(true);
+            } catch (err) {
+              gNote.replaceChildren(errorLine(err));
+              applyBtn.disabled = false;
+            }
+          },
+          "primary",
+        );
+        gc.replaceChildren(
+          listed?.cliNotice && el("p", { class: "muted" }, listed.cliNotice),
+          el("label", { class: "project-field" }, "选择已有群聊", sel),
+          el("label", { class: "project-field" }, "群聊 Room ID（留空切回单会话）", manualInput),
+          el("label", { class: "pick" }, noticeBox, "里程碑自动发送静默战报（--notice）"),
+          el("label", { class: "pick" }, rebindBox, "岗位派工自动无损换绑席位（member rebind）"),
+          el("footer", {}, applyBtn),
+          gNote,
+        );
+        gNote.textContent = rooms.length
+          ? "群聊中未 @ 成员的发言将以 0 Token 同步为本轮 Intake。"
+          : "未发现本机群聊；可先在 CodexHost Web 新建群聊后刷新。";
+      } catch (err) {
+        if (gd.open) gNote.replaceChildren(errorLine(err));
+      }
+    }
     async function submit(toTeam) {
       const original = input.value.trim();
       if (!original || busy) return;
       busy = true;
       send.disabled = chatOnly.disabled = input.readOnly = true;
+      const to = activeGroup ? [...selectedMentions] : [];
       try {
         if (toTeam) {
           await request(
             "teamRequest",
             { text: original, token, chatToken: token, replace: true },
-            (p) => request("say", { text: p.text, token: p.chatToken }),
+            (p) => request("say", { text: p.text, token: p.chatToken, ...(to.length ? { to } : {}) }),
           );
           d.close();
           await navigate("plan", { target: "team" });
         } else {
-          await request("say", { text: original, token });
+          await request("say", { text: original, token, ...(to.length ? { to } : {}) });
           input.value = "";
           token = requestToken();
           await read();
@@ -304,13 +389,22 @@ export function roundPanel(
       try {
         const c = await request("chat");
         if (!d.open) return;
+        activeGroup = c.mainKind === "group" ? c.group : null;
         intro.replaceChildren(
           el(
             "span",
             { class: "muted" },
-            c.archived ? "已归档 · 对话快照" : "迭代 " + n + " 专属会话",
+            c.archived
+              ? "已归档 · 对话快照"
+              : activeGroup
+                ? "迭代 " + n + " · 群聊主会话 · " + (activeGroup.roomTitle || activeGroup.roomId.slice(0, 8))
+                : "迭代 " + n + " 专属会话",
           ),
-          c.thread && !c.archived
+          activeGroup && el("span", { class: "pill" }, "群聊模式"),
+          !closed &&
+            !c.archived &&
+            btn(activeGroup ? "切换群聊 / 退回单会话" : "切换为群聊主会话", () => pickGroupRoom(), "textbtn"),
+          !activeGroup && c.thread && !c.archived
             ? c.guidanceBound
               ? threadLink(c.thread)
               : btn("连接实时状态后进入 Codex", async (e) => {
@@ -325,6 +419,38 @@ export function roundPanel(
                 })
             : "",
         );
+        if (activeGroup && !closed) {
+          const drawMentions = () => {
+            const members = activeGroup.members || [];
+            mentionsBar.replaceChildren(
+              el("small", { class: "muted" }, "发送对象："),
+              btn(
+                "仅记 Intake（0 Token）",
+                () => {
+                  selectedMentions.clear();
+                  drawMentions();
+                },
+                selectedMentions.size === 0 ? "selected" : "",
+              ),
+              ...members.map((m) => {
+                const handle = "@" + (m.handle || m.displayName);
+                const on = selectedMentions.has(handle);
+                return btn(
+                  "@" + (m.displayName || m.handle),
+                  () => {
+                    if (on) selectedMentions.delete(handle);
+                    else selectedMentions.add(handle);
+                    drawMentions();
+                  },
+                  on ? "selected" : "",
+                );
+              }),
+            );
+          };
+          drawMentions();
+        } else {
+          mentionsBar.replaceChildren();
+        }
         const signature = JSON.stringify(c.decisionDesk);
         if (signature !== decisionSnapshot) {
           decisionSnapshot = signature;
@@ -363,21 +489,32 @@ export function roundPanel(
         }
         const messages = c.turns.flatMap((t) =>
           t.messages
-            .filter((m) => !m.service)
+            .filter((m) => !m.service || (activeGroup && m.role === "system"))
             .map((m) =>
               el(
                 "article",
-                { class: "utterance" },
+                { class: m.role === "system" ? "utterance system-notice" : "utterance" },
                 el(
-                  "b",
-                  {},
-                  m.role !== "user"
-                    ? "主会话"
-                    : m.decision?.kind === "candidate"
-                      ? "你的候选答复"
-                      : m.decision
-                        ? "你的决策讨论"
-                        : "你 · Intake",
+                  "div",
+                  { class: "round-heading" },
+                  el(
+                    "b",
+                    {},
+                    m.role === "system"
+                      ? "ANS 系统战报"
+                      : m.role !== "user"
+                        ? (m.sender ? m.sender + " · 群成员" : "主会话")
+                        : m.decision?.kind === "candidate"
+                          ? "你的候选答复"
+                          : m.decision
+                            ? "你的决策讨论"
+                            : "你 · Intake",
+                  ),
+                  activeGroup &&
+                    m.role === "agent" &&
+                    m.thread &&
+                    m.thread !== activeGroup.roomId &&
+                    threadLink(m.thread),
                 ),
                 el("p", {}, m.text),
               ),

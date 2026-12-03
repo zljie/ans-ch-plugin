@@ -1,4 +1,5 @@
 import { el, btn, dialog, errorLine } from "../shared/ui.mjs";
+import { openHarnessStudio } from "./harness.mjs";
 export async function chooseProject(shell, api, invoke, onEnter, onSample) {
   const { d, content } = dialog(shell, "选择 Codex 项目");
   let turn = 0;
@@ -149,8 +150,17 @@ export async function chooseProject(shell, api, invoke, onEnter, onSample) {
                     { class: "muted" },
                     info.framework
                       ? "沿用这个目录中的 ANS 工作流。确认后将项目配置追加到 AGENTS.md。"
-                      : "启用 AI-Native-Scrum。确认后将在此目录运行官方初始化脚本、校验工作流，并补齐 AGENTS.md 的项目配置与技能入口。",
+                      : "启用 AI-Native-Scrum。确认后将按当前 ANS 仓库源运行初始化脚本、校验工作流，并补齐 AGENTS.md 的项目配置与技能入口。",
                   ),
+                  !info.framework &&
+                    btn(
+                      "配置 ANS 仓库源（本地 / 远程）",
+                      () =>
+                        openHarnessStudio(shell, invoke, {
+                          initialTab: "source",
+                        }),
+                      "textbtn",
+                    ),
                 );
               const message = el("p", { role: "status" }),
                 ok = el(
