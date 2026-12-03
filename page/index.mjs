@@ -1,3 +1,4 @@
+import { attentionBar } from "./attention.mjs";
 import { coverageRows } from "./review.mjs";
 import { standupPanel, retroPanel } from "./agile.mjs";
 import { chooseProject } from "./projects.mjs";
@@ -21,18 +22,25 @@ export function mount(root, api) {
   });
   const recovery = el("section", { class: "read-notice", "aria-label": "看板读取状态" });
   shell.append(recovery, body, status);
+  body.addEventListener("pointerdown", event => {
+    const menu = body.querySelector(".round-more[open]");
+    if (menu && !menu.contains(event.target)) menu.open = false;
+  });
   root.append(shell);
   let model,
     goalId = "",
     mode = "current",
     blocked = false,
-    review = false,
+    section = "board",
     sequence = 0,
     readsInFlight = 0,
     phase = "review",
     sampleMode = false,
     afterSelection = null;
   const history = new Map();
+  const navId = "ans-module-" + Math.random().toString(36).slice(2);
+  const laneScroll = new Map();
+  const expanded = new Map();
   const syncNotice = el("div", {
     role: "status",
     "aria-live": "polite",
@@ -55,7 +63,10 @@ export function mount(root, api) {
     stale = false;
     focusedGoal = goalId = lastSyncKey = "";
     mode = "current";
-    review = blocked = false;
+    section = "board";
+    blocked = false;
+    laneScroll.clear();
+    expanded.clear();
     syncNotice.replaceChildren();
     recovery.replaceChildren();
     body.replaceChildren();
@@ -362,6 +373,23 @@ export function mount(root, api) {
   function draw() {
     if (!model || stale) return;
     const round = model.round;
+    const full = !!(round && model.writeable && !model.sample);
+    const modules = full
+      ? [["board", "迭代看板"], ["plan", "决策与规划"], ["runs", "执行与交接"], ["review", "Review / Retro"]]
+      : [["board", "迭代看板"], ["review", "Review / Retro"]];
+    if (!modules.some(([key]) => key === section)) section = "board";
+    const review = section === "review";
+    const activeElement = shell.getRootNode().activeElement;
+    const openedMenu = body.querySelector(".round-more[open]");
+    const priorTab = activeElement?.getAttribute("data-module");
+    const priorCard = activeElement?.getAttribute("data-card-id");
+    const focusAnchor = activeElement?.closest?.("[data-job-key], [data-decision-id], [data-goal-key], [data-round-target]");
+    const anchorAttr = focusAnchor && ["data-job-key","data-decision-id","data-goal-key","data-round-target"].find(attr => focusAnchor.hasAttribute(attr));
+    for (const box of body.querySelectorAll(".lane-items[data-scroll-key]"))
+      laneScroll.set(box.dataset.scrollKey, box.scrollTop);
+    const previous = body.querySelector(".module-content[data-view-key]");
+    if (previous) for (const box of previous.querySelectorAll("details[data-round-target]"))
+      expanded.set(previous.dataset.viewKey + "/" + box.dataset.roundTarget, box.open);
     const drawing = context, rootAtDraw = model.root;
     const sameBoard = () => mounted && context === drawing && !stale;
     const call = (method, params, prepare) => sameBoard() ? invoke(method, params, prepare) : Promise.reject(Error("请重新打开当前看板。"));
@@ -409,9 +437,11 @@ export function mount(root, api) {
         ),
       ),
     );
-    select.value = g?.id || "";
+    if (review && !model.sample && round) select.prepend(el("option", {value:""}, "本轮全部 Goal"));
+    select.value = review && !model.sample && round ? focusedGoal : g?.id || "";
     select.onchange = () => {
-      goalId = select.value;
+      if (review && !model.sample && round) focusedGoal = select.value;
+      else goalId = select.value;
       draw();
     };
     const top = el(
@@ -436,8 +466,8 @@ export function mount(root, api) {
           model.sample
             ? "设备审计样例"
             : round
-              ? round.goals.length +
-                " 个已关联 Goal" +
+              ? (visibleGoals.length === 1 && round.goals.length === 1
+                  ? "目标 · " + visibleGoals[0].title : round.goals.length + " 个已关联 Goal") +
                 (round.draftRows.some((g) => !g.approved) &&
                 ["goals", "clarify"].includes(round.phase)
                   ? " · " +
@@ -490,30 +520,54 @@ export function mount(root, api) {
       timeline,
       (model.sample || review) && visibleGoals.length > 1 && select,
 
-      btn("刷新", () => refresh(), "textbtn"),
+      model.sample && btn("刷新", () => refresh(), "textbtn"),
     );
-    const tabs = el(
-      "div",
-      { class: "tabs" },
-      btn(
-        "迭代看板",
-        () => {
-          review = false;
-          draw();
+    function navigate(next, options = {}) {
+      if (!sameBoard() || !modules.some(([key]) => key === next)) return;
+      section = next;
+      focusedGoal = options.goal || "";
+      draw();
+      const content = body.querySelector(".module-content");
+      if (!content) return;
+      const group = [...content.querySelectorAll("[data-round-target]")].find(n => n.dataset.roundTarget === options.target);
+      const match = options.key && [...(group || content).querySelectorAll("[data-job-key], [data-decision-id], [data-goal-key], [data-goal-id]")].find(n =>
+        [n.dataset.jobKey,n.dataset.decisionId,n.dataset.goalKey,n.dataset.goalId].includes(options.key));
+      const target = match || group;
+      if (target) {
+        for (let n = target; n && n !== content; n = n.parentElement) if (n.tagName === "DETAILS") n.open = true;
+        const focus = target.tagName === "DETAILS" ? target.querySelector("summary") : target;
+        if (focus) {
+          if (!focus.hasAttribute("tabindex") && focus.tagName !== "SUMMARY") focus.tabIndex = -1;
+          focus.focus({preventScroll:true});
+          focus.scrollIntoView({block:"nearest",inline:"nearest"});
+        }
+      } else {
+        const tab = body.querySelector('[role="tab"][aria-selected="true"]');
+        tab?.focus({preventScroll:true});
+        tab?.scrollIntoView({block:"nearest",inline:"nearest"});
+      }
+    }
+
+    const tabs = el("div", { class:"tabs module-nav", role:"tablist", "aria-label":"迭代功能" },
+      modules.map(([key,label],index) => el("button", {
+        type:"button", role:"tab", id:navId+"-"+key, "data-module":key,
+        tabindex:section===key ? 0 : -1, class:section===key ? "on" : "",
+        "aria-selected":String(section===key), "aria-controls":navId+"-pane-"+key,
+        onclick:() => navigate(key),
+        onkeydown:event => {
+          let dest;
+          if (event.key === "ArrowRight") dest = (index+1)%modules.length;
+          else if (event.key === "ArrowLeft") dest = (index+modules.length-1)%modules.length;
+          else if (event.key === "Home") dest = 0;
+          else if (event.key === "End") dest = modules.length-1;
+          else return;
+          event.preventDefault();
+          navigate(modules[dest][0]);
         },
-        !review ? "on" : "",
-      ),
-      btn(
-        "Review / Retro",
-        () => {
-          review = true;
-          draw();
-        },
-        review ? "on" : "",
-      ),
+      },label))
     );
     let panel;
-    if (!review) {
+    if (section === "board") {
       const flag = el("input", { type: "checkbox" });
       flag.checked = blocked;
       flag.onchange = () => {
@@ -551,10 +605,11 @@ export function mount(root, api) {
             el("h3", {}, stage),
             el("span", { class: "counter" }, String(items.length)),
           ),
+          el("div", {class:"lane-items", role:"group", "data-scroll-key":[mode,blocked,i].join("/"), "aria-label": stage + "任务"},
           ...items.map((c) =>
             el(
               "button",
-              { type: "button", class: "card", onclick: () => detail(c, sprint) },
+              { type: "button", class: "card", "data-card-id":c.id, onclick: () => detail(c, sprint) },
               el(
                 "span",
                 { class: "card-top" },
@@ -579,7 +634,7 @@ export function mount(root, api) {
                 : null,
             ),
           ),
-          !items.length && el("p", { class: "empty" }, "暂无卡片"),
+          !items.length && el("p", { class: "empty" }, "暂无卡片")),
         );
       });
       panel = el(
@@ -597,12 +652,15 @@ export function mount(root, api) {
           ),
         el("div", { class: "board" }, cols),
       );
-    } else {
-      const group = (title, list) =>
+    } else if (review) {
+      const reviewGoals = full && focusedGoal ? visibleGoals.filter(x=>x.id===focusedGoal) : visibleGoals;
+      const reviewCards = full && focusedGoal ? sprint.filter(c=>c.goal===focusedGoal) : sprint;
+      const guided = new Set(full ? [round, ...round.lanes].flatMap(r=>(r.guide || []).map(row=>row.id)) : []);
+      const group = (title, list, key) =>
         el(
-          "section",
-          { class: "review-block" },
-          el("h3", {}, title + " · " + list.length),
+          "details",
+          { class: "review-block", "data-round-target":key },
+          el("summary", {}, title + " · " + list.length),
           ...list.map((c) =>
             btn(c.id + "　" + c.title, () => detail(c, sprint), "row"),
           ),
@@ -649,15 +707,17 @@ export function mount(root, api) {
       panel = el(
         "div",
         { class: "review-grid" },
-        ...visibleGoals.filter((goal) => goal.coverage?.items?.length).map((goal) => el("section", { class: "review-block" },
-          el("h3", {}, goal.id + " · " + goal.title), coverageRows(goal.coverage))),
+        ...reviewGoals.filter(goal => goal.coverage?.items?.length && !guided.has(goal.id)).map(goal =>
+          el("details", {class:"review-block","data-round-target":"coverage-"+goal.id,open:reviewGoals.length===1},
+            el("summary", {}, goal.id+" · "+goal.title+" · 证据 "+goal.coverage.valid+"/"+goal.coverage.total),
+            coverageRows(goal.coverage))),
         group(
           "验收通过",
-          sprint.filter((c) => c.accepted),
+          reviewCards.filter((c) => c.accepted), "accepted",
         ),
         group(
           "待结转",
-          sprint.filter((c) => !c.accepted),
+          reviewCards.filter((c) => !c.accepted), "carry",
         ),
         round
           ? retroPanel(
@@ -718,32 +778,55 @@ export function mount(root, api) {
       history.onchange = () => reload(Number(history.value));
       projectBar.replaceChild(history, projectBar.lastChild);
     }
-    const flow =
-      !model.sample && model.writeable
-        ? roundPanel(shell, model, call, reload, focusedGoal, (id) => {
-            if (!sameBoard()) return;
-            focusedGoal = id;
-            draw();
-          })
-        : null;
-    if (!model.sample)
-      projectBar.append(btn("刷新", () => refresh(), "textbtn"));
-    body.replaceChildren(
-      ...[
-        projectBar,
-        top,
-        model.sample || (review && visibleGoals.length > 1) ? menu : null,
-        !review &&
-          standupPanel(round, (id) => {
-            const c = model.cards.find((c) => c.id === id);
-            if (c) detail(c, sprint);
-          }),
-        round && !model.sample && syncNotice,
-        flow,
-        tabs,
-        panel,
-      ].filter(Boolean),
-    );
+    const flow = !model.sample && model.writeable
+      ? roundPanel(shell, model, call, reload, focusedGoal, id => navigate(id ? "runs" : "plan", {goal:id}), {section,navigate})
+      : null;
+    const openCard = id => {
+      const card = model.cards.find(c => c.id === id);
+      if (card && sameBoard()) detail(card,sprint);
+    };
+    const attention = full ? attentionBar(round,navigate,openCard) : null;
+    if (!model.sample) projectBar.append(btn("刷新", () => refresh(), "textbtn"));
+    const viewKey = [context, selectedRound, section, focusedGoal].join("/");
+    const standup = section === "runs" && !focusedGoal && standupPanel(round,openCard);
+    const content = el("section", {
+      id: navId+"-pane-"+section, role:"tabpanel", class:"module-content", tabindex:0,
+      "data-section":section, "data-view-key":viewKey, "aria-labelledby":navId+"-"+section,
+    }, (model.sample || (review && visibleGoals.length>1)) && menu,
+       flow?.content, panel,
+       standup && el("details", {class:"round-box","data-round-target":"standup"},
+         el("summary", {}, "站会待办明细"), standup));
+    body.replaceChildren(...[
+      el("div", {class:"workspace-head"}, projectBar,flow?.toolbar), top, attention,
+      round && !model.sample && syncNotice, tabs,
+      ...modules.map(([key]) => key === section ? content : el("section", {
+        id: navId+"-pane-"+key, role:"tabpanel", "aria-labelledby":navId+"-"+key, hidden:true,
+      })),
+    ].filter(Boolean));
+    for (const box of content.querySelectorAll("details[data-round-target]")) {
+      const key = viewKey + "/" + box.dataset.roundTarget;
+      if (expanded.has(key)) box.open = expanded.get(key);
+    }
+    for (const box of content.querySelectorAll(".lane-items[data-scroll-key]"))
+      box.scrollTop = laneScroll.get(box.dataset.scrollKey) || 0;
+    if (openedMenu && previous?.dataset.viewKey === viewKey) {
+      const menu = body.querySelector(".round-more");
+      if (menu) {
+        menu.open = true;
+        if (openedMenu.contains(activeElement)) [...menu.querySelectorAll("summary,button")]
+          .find(n => n.textContent === activeElement.textContent)?.focus({preventScroll:true});
+      }
+    }
+    if (priorTab === section) tabs.querySelector('[aria-selected="true"]')?.focus({preventScroll:true});
+    if (priorCard) [...content.querySelectorAll("[data-card-id]")].find(n=>n.dataset.cardId===priorCard)?.focus({preventScroll:true});
+    if (anchorAttr && previous?.dataset.viewKey === viewKey && previous.contains(activeElement)) {
+      const anchor = [...content.querySelectorAll("["+anchorAttr+"]")].find(n => n.getAttribute(anchorAttr) === focusAnchor.getAttribute(anchorAttr));
+      if (anchor) {
+        const copy = activeElement === focusAnchor ? anchor :
+          [...anchor.querySelectorAll("button,summary,a")].find(n => n.tagName === activeElement.tagName && n.textContent === activeElement.textContent);
+        if (copy && !copy.disabled) copy.focus({preventScroll:true});
+      }
+    }
   }
   function canSync() {
     return (

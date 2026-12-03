@@ -276,7 +276,7 @@ export function goalOverview(
             : phaseNames[r.phase];
     const card = el(
       "article",
-      { class: "goal-next" },
+      {class:"goal-next", "data-goal-key":g.key, "data-goal-id":lane?.id || g.approved || g.existingGoal || "", tabindex:-1},
       el(
         "div",
         {},
@@ -347,8 +347,11 @@ export function goalOverview(
   for (const l of r.lanes.filter(
     (l) =>
       !r.draftRows.some((g) => g.approved === l.id || g.existingGoal === l.id),
-  ))
-    cards.append(btn(l.id + " · " + phaseStatus(l, phaseNames), () => focus(l.id)));
+  )) {
+    const link = btn(l.id + " · " + phaseStatus(l, phaseNames), () => focus(l.id));
+    link.dataset.goalId = l.id;
+    cards.append(link);
+  }
   for (const id of r.goals.filter(
     (id) =>
       !r.lanes.some((l) => l.id === id) &&
@@ -367,7 +370,7 @@ export function goalOverview(
     cards.append(
       el(
         "article",
-        { class: "goal-next" },
+        {class:"goal-next","data-goal-id":id,tabindex:-1},
         el("b", {}, id + " · " + (goal?.title || "")),
         el("p", {}, next),
       ),

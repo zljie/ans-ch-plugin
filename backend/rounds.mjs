@@ -426,7 +426,8 @@ function publicRound(src, r, v, child = false, shared = joined(r), at = Date.par
       coverage: reviewCoverage(v.goals.find(g=>g.id===row.id)?.coverage,row,src),
       canAccept: reviewable(row, v, src),
     })),
-    jobs: records.map(({job,view}) => ({
+    jobs: records.map(({job,view,active,goal}) => ({
+      active,goal,
       key:job.key,kind:job.kind,title:job.title,task:job.task,thread:job.thread,status:job.status,...view,
       ...(job.error !== undefined ? {error:job.error} : {}),
       ...(job.summary !== undefined ? {summary:job.summary} : {}),

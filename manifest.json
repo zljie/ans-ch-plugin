@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "ans-sprint",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "name": {
     "en": "ANS Sprint Workbench",
     "zh-CN": "ANS 迭代工作台"
@@ -32,8 +32,8 @@
     "entry": "backend/index.mjs"
   },
   "screenshots": [
-    "assets/decisions.png",
-    "assets/preview.png"
+    "assets/preview.png",
+    "assets/decisions.png"
   ],
   "icon": "assets/icon.png"
 }

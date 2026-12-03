@@ -19,6 +19,9 @@ try {
   });
   await page.goto("https://queue.test/");
   await page.evaluate(async () => {
+    const { attentionBar } = await import("/page/attention.mjs");
+    if(attentionBar({phase:"build",jobs:[{key:"q",kind:"build",task:"TASK-090",title:"常规等待",active:true,status:"queued",queueState:"dependency",dependencyReasons:["TASK-089"]}]},()=>{},()=>{}) !== null)
+      throw Error("a build job waiting only on its predecessor is not an urgent human action");
     const { roundPanel } = await import("/page/rounds.mjs");
     const at = (seconds) => new Date(Date.now() - seconds * 1000).toISOString();
     const common = { number: 8, jobs: [], carried: [], intakes: [], outcomes: {}, guide: [], stories: [], plan: [], goals: [], tasks: [] };
@@ -33,10 +36,12 @@ try {
       team: { phase: "synthesis", revision: 1, request: "设备编辑留痕", members: [qa], director },
       queue: { readyCount: 1, dispatchingCount: 1, dependencyCount: 1, humanCount: 1, oldestReady: { key: pm.key, goal: lane.id, title: "产品经理", readyAt: pm.readyAt, waitMs: 12500 } } };
     window.calls = [];
-    window.show = (which = "") => {
-      const shell = document.querySelector("main");
-      shell.replaceChildren(roundPanel(shell, { root: "/fixture", selectedNumber: 8, nextNumber: 9, round: root, cards: [], goals: [] },
-        async (op, p) => window.calls.push([op, p]), () => {}, which, (id) => window.show(id)));
+    window.show = (which = "", section="runs") => {
+      const shell=document.querySelector("main");
+      const {toolbar,content}=roundPanel(shell, {root:"/fixture",selectedNumber:8,nextNumber:9,round:root,cards:[],goals:[]},
+        async(op,p)=>window.calls.push([op,p]),()=>{},which,id=>window.show(id,"runs"),
+        {section,navigate:(target,options={})=>window.show(options.goal||"",target)});
+      shell.replaceChildren(...[toolbar,content].filter(Boolean));
     };
     window.advancePM = () => {
       Object.assign(pm, { status: "running", queueState: "running", submittedAt: at(87.789), readyAt: at(85.234), firstAttemptAt: at(84), startedAt: at(83), queueWaitMs: 1234, submitToAttemptMs: 3789, thread: "pm-thread" });
@@ -65,10 +70,11 @@ try {
   assert.doesNotMatch(await row("开发").innerText(), /就绪后已等/);
   assert.match(await row("测试").innerText(), /等待人工答复/);
   assert.match(await row("测试").innerText(), /测试数据由谁提供/);
+  assert.match(await row("导演汇总").innerText(), /会话启动至今/);
+  await page.evaluate(()=>window.show("","plan"));
   const team = page.getByRole("region", { name: "团队交付方案" });
   assert.equal(await team.getByRole("link", {name:"进入测试会话答复"}).getAttribute("href"), "codex://threads/qa-native");
   assert.match(await team.locator(".job-line").filter({hasText:"导演汇总"}).innerText(), /Host 最近核对/);
-  assert.match(await row("导演汇总").innerText(), /会话启动至今/);
   await page.getByRole("button", { name: /GOAL-007 · 产品经理拆分 · 等待首次派工/ }).click();
   assert.match(await summary.innerText(), /本 Goal 待派工 1/);
   assert.match(await row("产品经理").innerText(), /就绪后已等 12 秒/);

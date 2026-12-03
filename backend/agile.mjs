@@ -217,12 +217,14 @@ export function standup(r, v, qrows, shared = r) {
     if (c.accepted) continue;
     const handoff = c.handoffs?.at(-1);
     const who = c.owner || "任务负责人";
-    for (const dep of dependencyWaits(r, v, c, shared)) {
+    const waiting = dependencyWaits(r, v, c, shared);
+    for (const dep of waiting) {
       const prev = v.cards.find((t) => t.id === dep);
       items.push({
         kind: "handoff",
         id: c.id,
         goal: c.goal,
+        priorityAttention: false,
         who: prev?.owner || "前置项负责人",
         action: "完成 " + dep + "，供 " + who + " 接手 " + c.title,
       });
@@ -256,6 +258,7 @@ export function standup(r, v, qrows, shared = r) {
       if (missing.length)
         items.push({
           kind: "evidence",
+          priorityAttention: !waiting.length && (c.stage >= 3 || !!handoff),
           id: c.id,
           goal: c.goal,
           who,

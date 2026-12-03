@@ -10,10 +10,15 @@ const base = fileURLToPath(new URL("../",import.meta.url));
 const kit = process.argv[2] || process.env.ANS_TEST_KIT;
 if (!kit) throw Error("Provide the ANS fixture kit containing .ai/tools.");
 const {chromium} = createRequire(import.meta.url)(process.env.PLAYWRIGHT_CORE_PATH || "playwright-core");
-const browser = await chromium.launch({channel:"chrome",headless:true});
+let server, browser;
 const errors = [];
 async function board(rpc) {
-  const page = await browser.newPage({viewport:{width:1440,height:900},locale:"zh-CN"});
+  // Playwright's page timeout starts after this call. A failed renderer can leave newPage pending.
+  let timer;
+  const page = await Promise.race([
+    browser.newPage({viewport:{width:1440,height:900},locale:"zh-CN"}),
+    new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error("隔离 Chromium 在 20 秒内未创建工作台页面。")),20000);}),
+  ]).finally(()=>clearTimeout(timer));
   page.setDefaultTimeout(12000);
   page.on("pageerror",(e)=>errors.push(e.message));
   await page.exposeFunction("rpc",rpc);
@@ -35,11 +40,14 @@ try {
   const r=await f.until(s=>s.team?.phase==="choice");
   const choice=r.decisionDesk.items.find(i=>i.kind==="goal");
   const calls=[];
+  server=await chromium.launchServer({channel:"chrome",headless:true,host:"127.0.0.1",timeout:20000});
+  browser=await chromium.connect(server.wsEndpoint(),{timeout:10000});
   const p=await board(async(m,args)=>{calls.push([m,args]);return f.rpc(m,args);});
   const panel=p.locator('.decision-desk[data-channel="panel"]');
   const chat=p.locator('.decision-desk[data-channel="chat"]');
   const card=(where)=>where.locator('[data-decision-id="'+choice.id+'"]');
   const form=()=>p.getByRole("dialog",{name:"处理决定 · "+choice.title,exact:true});
+  await p.getByRole("tab",{name:"决策与规划",exact:true}).click();
   await button(card(panel),"处理决定").click();
   await form().locator('input[value="__custom"]').check();
   await form().getByLabel("自定义方案或补充要求").fill("保留旧设备原始编号");
@@ -66,12 +74,14 @@ try {
   assert.equal(accepted.decisionDesk.receipts[0].id,receiptId);
   assert.ok(accepted.decisionDesk.receipts[0].job?.requestId);
   await button(p.getByRole("dialog",{name:/主会话/}),"关闭").click();
+  await p.getByRole("tab",{name:"决策与规划",exact:true}).click();
   await panel.locator('[data-receipt-id="'+receiptId+'"]').waitFor({state:"attached"});
   assert.equal(await card(panel).count(),0);
   const selected=calls.filter(([m,x])=>m==="roundAction" && x.op==="resolveDecision" && x.option==="B");
   assert.equal(selected.length,1);
   assert.equal(selected[0][1].decisionId,choice.id);
   assert.equal(selected[0][1].channel,"chat");
+  await p.getByRole("tab",{name:"执行与交接",exact:true}).click();
   const usage=p.locator(".goal-usage");await usage.locator("summary").click();
   assert.match(await usage.innerText(),/团队分析 1 版/);
   assert.match(await usage.innerText(),/暂无计量/);
@@ -111,10 +121,13 @@ try {
   await coverage.getByRole("heading",{name:"逐项验收证据 · 0/1"}).waitFor();
   assert.match(await coverage.locator("details").filter({hasText:"AC-02"}).innerText(),/edit-audit/);
   await button(drawer,"关闭").click();
-  await button(page,"Review / Retro").click();
+  await page.getByRole("tab",{name:"Review / Retro",exact:true}).click();
   const aggregate = page.getByRole("region",{name:"逐项验收证据"});
   await aggregate.getByRole("heading",{name:"逐项验收证据 · 1/2"}).waitFor();
   assert.match(await aggregate.locator("summary").filter({hasText:"AC-01"}).innerText(),/技术证据齐全/);
   assert.deepEqual(errors,[]);
   console.log("PASS "+process.version+" · 同一 Task 侧栏双向跳转、返回、设备新增仍有效、缺编辑证据可定位、Review 复用逐项数据");
-} finally { await browser.close(); f.close(); }
+} finally {
+  try { if (server) await server.kill(); }
+  finally { f.close(); }
+}

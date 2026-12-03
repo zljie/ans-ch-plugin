@@ -73,6 +73,7 @@ async function run(harness) {
       });
     });
     await page.goto(site);
+    await page.getByRole("tab", {name:"决策与规划",exact:true}).click();
     const card = page.locator(".goal-next").filter({ hasText: "设备编辑审计" });
     const ask = card.getByRole("button", {
       name: "请团队提供三个方案",
