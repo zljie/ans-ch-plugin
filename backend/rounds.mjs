@@ -588,6 +588,9 @@ function publicRound(src, r, v, child = false, shared = joined(r), at = Date.par
     ? []
     : replySuggestions(r, conversation(src, r.number));
   const promise = r.phase === "plan" && r.plan ? commitment(src, r, v) : null;
+  const bindings = readBindings(src);
+  const plannedBinding = (roleId) =>
+    roleId === "director" ? bindings.director : bindings.roleBindings?.[roleId];
   return {
     number: r.number,
     phase: r.phase,
@@ -633,16 +636,23 @@ function publicRound(src, r, v, child = false, shared = joined(r), at = Date.par
       coverage: reviewCoverage(v.goals.find(g=>g.id===row.id)?.coverage,row,src),
       canAccept: reviewable(row, v, src),
     })),
-    jobs: records.map(({job,view,active,goal}) => ({
-      active,goal,
-      key:job.key,kind:job.kind,title:job.title,task:job.task,thread:job.thread,status:job.status,...view,
-      ...(job.role ? {role:job.role} : {}),
-      ...(job.hostRole ? {hostRole:job.hostRole} : {}),
-      ...(job.worktree ? {worktree:job.worktree} : {}),
-      ...(job.error !== undefined ? {error:job.error} : {}),
-      ...(job.summary !== undefined ? {summary:job.summary} : {}),
-      ...(job.evidence !== undefined ? {evidence:job.evidence} : {}),
-    })),
+    jobs: records.map(({job,view,active,goal}) => {
+      const roleId = jobRoleId(job);
+      const planned = !job.runtimeBound && roleId ? plannedBinding(roleId) : null;
+      const effectiveHostRole = job.hostRole || planned?.hostRole || "";
+      const effectiveWorktree =
+        job.worktree || (planned?.worktree && job.kind === "build" ? "planned" : "");
+      return {
+        active,goal,
+        key:job.key,kind:job.kind,title:job.title,task:job.task,thread:job.thread,status:job.status,...view,
+        ...(roleId ? {role:roleId} : {}),
+        ...(effectiveHostRole ? {hostRole:effectiveHostRole} : {}),
+        ...(effectiveWorktree ? {worktree:effectiveWorktree} : {}),
+        ...(job.error !== undefined ? {error:job.error} : {}),
+        ...(job.summary !== undefined ? {summary:job.summary} : {}),
+        ...(job.evidence !== undefined ? {evidence:job.evidence} : {}),
+      };
+    }),
     pendingCarry: !!r.pendingSources?.length,
     lastError: r.lastError || "",
     questions: openQuestions(r).map((q) => q.message),
@@ -1807,6 +1817,17 @@ export function roundService(host, extensionDir) {
         choice: team.result.options.find(option => option.id === team.selected.option),
         revision: team.revision,
       } : null;
+      const triageContext =
+        selectingTeamOption && (team.triage || team.skipped?.length)
+          ? {
+              summary: team.triage?.summary || "",
+              signals: team.triage?.signals || [],
+              skipped: (team.skipped || []).map(({ role, reason }) => ({
+                role,
+                reason,
+              })),
+            }
+          : null;
       const lane = {
         number,
         from: r.from ?? null,
@@ -1831,7 +1852,14 @@ export function roundService(host, extensionDir) {
           : r.main?.thread
             ? { thread: r.main.thread }
             : null,
-        approvedGoal: { by: owner, at: now(), ref: reason, source: g, ...(iterationPlan ? { iterationPlan } : {}) },
+        approvedGoal: {
+          by: owner,
+          at: now(),
+          ref: reason,
+          source: g,
+          ...(iterationPlan ? { iterationPlan } : {}),
+          ...(triageContext ? { triage: triageContext } : {}),
+        },
       };
       for (const t of carried)
         if (r.work[t] && r.jobs[r.work[t]]) {
@@ -2553,6 +2581,7 @@ export function roundService(host, extensionDir) {
           "迭代 " + r.number + " · 技术架构师",
           (r.approvedGoal?.iterationPlan ? contractRule + "\n" : "") + architectPrompt({
             ...(r.approvedGoal?.iterationPlan ? { iterationPlan: r.approvedGoal.iterationPlan } : {}),
+            ...(r.approvedGoal?.triage ? { triageContext: r.approvedGoal.triage } : {}),
             stories: r.stories,
             existingTasks: taskSet(r, v).map((c) => ({
               id: c.id,

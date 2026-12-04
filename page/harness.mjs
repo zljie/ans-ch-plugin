@@ -17,6 +17,8 @@ export async function openHarnessStudio(
   let selectedSkillPath = "";
   let selectedPromptId = "";
   let selectedSignals = new Set(["business_rule"]);
+  const pendingBindings = new Map();
+  let lastBoundProject = "";
   const feedback = el("p", { role: "status", class: "round-feedback" });
   const stage = el("div", { class: "harness-stage" });
 
@@ -33,6 +35,10 @@ export async function openHarnessStudio(
         })),
       ]);
       if (!d.open) return;
+      if (inspected.projectRoot !== lastBoundProject) {
+        pendingBindings.clear();
+        lastBoundProject = inspected.projectRoot || "";
+      }
       data = inspected;
       scope = inspected.scope;
       groupInfo = groups || { cliSupported: false, rooms: [] };
@@ -521,8 +527,18 @@ export async function openHarnessStudio(
       );
     }
     const hostRoles = data.hostRoles || [];
+    const editors = [];
     const cards = allRoles.map((role) => {
       const isDirector = role.id === "director";
+      const draft = pendingBindings.get(role.id);
+      const currentHostRole =
+        draft !== undefined ? draft.hostRole : role.binding?.hostRole || "";
+      const currentSeat =
+        draft !== undefined
+          ? draft.seat
+          : data.bindings?.groupChat?.seatMap?.[role.id] || "";
+      const currentWorktree =
+        draft !== undefined ? draft.worktree : role.binding?.worktree === true;
       const roleSelect = el(
         "select",
         { "aria-label": role.label + " 绑定的 CodexHost Role", disabled: !data.projectWriteable },
@@ -532,7 +548,7 @@ export async function openHarnessStudio(
             "option",
             {
               value: hr.slug,
-              selected: role.binding?.hostRole === hr.slug,
+              selected: currentHostRole === hr.slug,
             },
             hr.name +
               " (" +
@@ -544,16 +560,28 @@ export async function openHarnessStudio(
           ),
         ),
       );
+      roleSelect.value = currentHostRole;
       const seatInput = el("input", {
-        value: data.bindings?.groupChat?.seatMap?.[role.id] || "",
+        value: currentSeat,
         placeholder: role.defaultSeat || role.id,
         disabled: !data.projectWriteable,
       });
       const wtCheck = el("input", {
         type: "checkbox",
-        checked: role.binding?.worktree === true,
+        checked: currentWorktree,
         disabled: !data.projectWriteable || isDirector,
       });
+      const recordDraft = () => {
+        pendingBindings.set(role.id, {
+          hostRole: roleSelect.value,
+          seat: seatInput.value.trim(),
+          worktree: wtCheck.checked,
+        });
+      };
+      roleSelect.onchange = recordDraft;
+      seatInput.oninput = recordDraft;
+      wtCheck.onchange = recordDraft;
+      editors.push({ role, isDirector, roleSelect, seatInput, wtCheck });
       const saveBtn = btn("保存绑定", async () => {
         saveBtn.disabled = true;
         feedback.replaceChildren();
@@ -575,6 +603,7 @@ export async function openHarnessStudio(
             },
           };
           await invoke("harnessSaveBindings", payload);
+          pendingBindings.delete(role.id);
           await load(scope);
           await onChanged();
           feedback.replaceChildren(
@@ -647,7 +676,76 @@ export async function openHarnessStudio(
           ),
       );
     });
-    return el("div", { class: "harness-stack" }, cards);
+    const saveAllBtn = btn(
+      "一键保存全部绑定",
+      async () => {
+        saveAllBtn.disabled = true;
+        feedback.replaceChildren();
+        try {
+          const roleBindings = {};
+          const seatMap = {};
+          let director;
+          for (const ed of editors) {
+            seatMap[ed.role.id] = ed.seatInput.value.trim();
+            if (ed.isDirector) {
+              director = { hostRole: ed.roleSelect.value };
+            } else {
+              roleBindings[ed.role.id] = {
+                hostRole: ed.roleSelect.value,
+                worktree: ed.wtCheck.checked,
+              };
+            }
+          }
+          await invoke("harnessSaveBindings", {
+            expectedRoot: data.projectRoot || expectedRoot,
+            roleBindings,
+            ...(director !== undefined ? { director } : {}),
+            groupChat: { seatMap },
+          });
+          pendingBindings.clear();
+          await load(scope);
+          await onChanged();
+          feedback.replaceChildren(
+            el("span", { class: "ok-line" }, "已批量保存全部角色绑定到 .ai/runtime-bindings.json。"),
+          );
+        } catch (e) {
+          feedback.replaceChildren(errorLine(e));
+        } finally {
+          saveAllBtn.disabled = false;
+        }
+      },
+      "primary",
+    );
+    const autoMatchBtn = btn("自动匹配已导入 ANS 角色", () => {
+      let matchedCount = 0;
+      for (const ed of editors) {
+        const hit = hostRoles.find(
+          (hr) => hr.slug === ed.role.defaultSlug && hr.avatarCompatible !== false,
+        );
+        if (hit) {
+          ed.roleSelect.value = hit.slug;
+          pendingBindings.set(ed.role.id, {
+            hostRole: hit.slug,
+            seat: ed.seatInput.value.trim(),
+            worktree: ed.wtCheck.checked,
+          });
+          matchedCount++;
+        }
+      }
+      feedback.replaceChildren(
+        el(
+          "span",
+          { class: matchedCount ? "ok-line" : "muted" },
+          matchedCount
+            ? "已为 " + matchedCount + " 个岗位匹配对应的 CodexHost Role，请点「一键保存全部绑定」生效。"
+            : "尚未发现可自动匹配的兼容 ans-* 角色，请先在下方导入。",
+        ),
+      );
+    });
+    const bulkBar = data.projectWriteable
+      ? el("div", { class: "round-actions" }, saveAllBtn, autoMatchBtn)
+      : null;
+    return el("div", { class: "harness-stack" }, bulkBar, cards);
   }
 
   function renderSkillsTab() {

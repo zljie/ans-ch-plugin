@@ -403,6 +403,57 @@ function makeSandbox() {
           },
         };
       }
+      if (job.kind === "pm") {
+        const [g] = JSON.parse(job.prompt.split("\n").findLast((s) => s.startsWith("[{")));
+        return {
+          threadId: id,
+          harnessId: "codex",
+          status: "completed",
+          result: {
+            availability: "available",
+            text: JSON.stringify({
+              stories: [
+                {
+                  key: "S1",
+                  goal: g.id,
+                  title: "核心交付故事",
+                  area: "核心模块",
+                  ac: g.goal.success,
+                  positive: "正向验证通过",
+                  negative: "非法输入被拒绝",
+                  surface: "本地页面",
+                },
+              ],
+            }),
+          },
+        };
+      }
+      if (job.kind === "architect") {
+        return {
+          threadId: id,
+          harnessId: "codex",
+          status: "completed",
+          result: {
+            availability: "available",
+            text: JSON.stringify({
+              tasks: [
+                {
+                  key: "T1",
+                  story: "S1",
+                  role: "developer_agent",
+                  title: "核心实现",
+                  work: "实现功能",
+                  method: "运行单元测试",
+                  handoff: "提交测试输出",
+                  priority: "P1",
+                  evidence: ["src/index.js"],
+                  depends: [],
+                },
+              ],
+            }),
+          },
+        };
+      }
       return {
         threadId: id,
         harnessId: "codex",
@@ -880,6 +931,40 @@ test("Director triage: docs summary skips all 6 specialists with direct synthesi
     assert.equal(s.startedJobs.filter((j) => j.kind === "triage").length, triageBefore);
     assert.deepEqual(manualBoard.round.team.members.map((m) => m.role), ["security_agent"]);
     assert.equal(manualBoard.round.team.skipped.length, 3);
+
+    // Case 5: Adopting a triaged/manual goal projects bound hostRole onto queued jobs immediately
+    // AND forwards triage skipped-roles context into architectPrompt!
+    await s.rpc("harnessSaveBindings", {
+      expectedRoot: s.root,
+      roleBindings: {
+        product_agent: { hostRole: "ans-product" },
+        architect_agent: { hostRole: "ans-architect" },
+        developer_agent: { hostRole: "ans-developer", worktree: true },
+      },
+    });
+    await s.rpc("roundAction", {
+      expectedRoot: s.root,
+      number: 1,
+      op: "teamPick",
+      option: "B",
+      hash: manualBoard.round.team.hash,
+      owner: "测试负责人",
+    });
+    const afterPick = await s.rpc("read", { number: 1 });
+    const pmProjected = afterPick.round.lanes[0].jobs.find((j) => j.kind === "pm");
+    assert.equal(pmProjected.hostRole, "ans-product", "queued/active PM job projects bound hostRole");
+
+    for (let i = 0; i < 15; i++) {
+      const b = await s.rpc("read", { number: 1 });
+      if (b.round.lanes[0].phase === "plan") break;
+      await s.rpc("roundTick", { expectedRoot: s.root, number: 1 });
+    }
+    const archJob = s.startedJobs.find((j) => j.kind === "architect");
+    assert.ok(archJob, "architect job ran");
+    assert.equal(archJob.hostRole, "ans-architect");
+    const archPayload = JSON.parse(archJob.prompt.split("\n").findLast((l) => l.startsWith("{")));
+    assert.ok(archPayload.triageContext, "triageContext forwarded to architectPrompt");
+    assert.equal(archPayload.triageContext.skipped.length, 3, "skipped roles forwarded to architect");
   } finally {
     s.cleanup();
   }

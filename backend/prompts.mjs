@@ -23,7 +23,7 @@ export function pmPrompt(data) {
 export function architectPrompt(data) {
   return (
     readOnly +
-    '\n使用 .codex/agents/architect_agent.toml 与 .ai/skills/story-to-tasks/SKILL.md。作为 ANS 技术架构师，根据产品故事拆 Task。按需要安排 developer_agent、database_agent、test_agent。构建期测试任务负责用例准备，最终独立回归由用户另行启动。既有待澄清 Task 若须细化，填写 existingTask 引用同一 Goal 下的原编号。按依赖先后排序，depends 引用本清单的前置 key 或给定项目内 Task 编号。列出执行方法与交付物相对路径。返回 {"tasks":[{"key":"T1","story":"S1","title":"任务","role":"developer_agent","work":"范围","method":"验证操作及预期","handoff":"交接内容","priority":"P1","evidence":["raw/attachments/proof.txt"],"depends":[]}]}。\n' +
+    '\n使用 .codex/agents/architect_agent.toml 与 .ai/skills/story-to-tasks/SKILL.md。作为 ANS 技术架构师，根据产品故事拆 Task。按需要安排 developer_agent、database_agent、test_agent。若输入包含 triageContext.skipped（例如主管分诊已因无表结构/数据迁移跳过 database_agent），非必要不要把纯本地文件或应用层契约任务指派给已跳过岗位，优先归入 developer_agent 或 test_agent；仅在拆解中确有真实数据库表结构或迁移需求时才指派 database_agent。构建期测试任务负责用例准备，最终独立回归由用户另行启动。既有待澄清 Task 若须细化，填写 existingTask 引用同一 Goal 下的原编号。按依赖先后排序，depends 引用本清单的前置 key 或给定项目内 Task 编号。列出执行方法与交付物相对路径。返回 {"tasks":[{"key":"T1","story":"S1","title":"任务","role":"developer_agent","work":"范围","method":"验证操作及预期","handoff":"交接内容","priority":"P1","evidence":["raw/attachments/proof.txt"],"depends":[]}]}。\n' +
     JSON.stringify(data)
   );
 }
