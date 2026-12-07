@@ -1,0 +1,136 @@
+name: Build & Release CodexHost Plugin
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate JS syntax and manifest metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          while IFS= read -r -d '' file; do
+            node --check "$file"
+          done < <(find backend page shared -type f -name '*.mjs' -print0)
+
+          node -e '
+            const fs = require("node:fs");
+            const m = JSON.parse(fs.readFileSync("manifest.json", "utf8"));
+            if (m.manifestVersion !== 2) throw new Error("manifestVersion must be 2");
+            if (!/^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$/.test(m.id || "")) {
+              throw new Error("Invalid extension id: " + m.id);
+            }
+            if (!m.version || !String(m.version).trim()) {
+              throw new Error("Missing manifest.version");
+            }
+            const version = String(m.version).trim();
+            const tag = version.startsWith("v") ? version : `v${version}`;
+            const asset = `${m.id}.zip`;
+            const out = process.env.GITHUB_OUTPUT;
+            fs.appendFileSync(out, `id=${m.id}\n`);
+            fs.appendFileSync(out, `version=${version}\n`);
+            fs.appendFileSync(out, `tag=${tag}\n`);
+            fs.appendFileSync(out, `asset=${asset}\n`);
+          '
+
+      - name: Pack and validate CodexHost ZIP
+        id: pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          ASSET="${{ steps.meta.outputs.asset }}"
+          python3 tools/pack.py --output "outputs/${ASSET}" --sha256
+          SHA256="$(awk '{print $1}' "outputs/${ASSET}.sha256")"
+          SIZE="$(wc -c < "outputs/${ASSET}" | tr -d ' ')"
+          {
+            echo "sha256=${SHA256}"
+            echo "size=${SIZE}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Packed outputs/${ASSET} (${SIZE} bytes, sha256=${SHA256})"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.id }}-${{ steps.meta.outputs.tag }}-${{ github.sha }}
+          path: |
+            outputs/${{ steps.meta.outputs.asset }}
+            outputs/${{ steps.meta.outputs.asset }}.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          ASSET: ${{ steps.meta.outputs.asset }}
+          SHA256: ${{ steps.pack.outputs.sha256 }}
+          SIZE: ${{ steps.pack.outputs.size }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${SHA:0:7}"
+          COMMIT_MSG="$(git log -1 --pretty=%s)"
+
+          cat > outputs/release-notes.md <<EOF
+          ## ANS Sprint Workbench ${TAG}
+
+          - **Version**: \`${VERSION}\`
+          - **Commit**: \`${SHORT_SHA}\` (${COMMIT_MSG})
+          - **Package**: \`${ASSET}\` (${SIZE} bytes)
+          - **SHA-256**: \`${SHA256}\`
+
+          ### CodexHost 导入方式
+          1. 打开 CodexHost → **插件中心** → **导入插件** → **GitHub**
+          2. 仓库填写：\`https://github.com/${REPO}\`（或 \`${REPO}\`）
+          3. 其余字段留空（自动下载最新 Release 的 \`${ASSET}\` 附件），点击 **安装** 即可。
+          EOF
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f "$TAG" "$SHA"
+          git push origin "refs/tags/$TAG" --force
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "outputs/${ASSET}" "outputs/${ASSET}.sha256" --clobber
+            gh release edit "$TAG" \
+              --title "ANS Sprint Workbench ${TAG}" \
+              --latest \
+              --notes-file outputs/release-notes.md
+          else
+            gh release create "$TAG" "outputs/${ASSET}" "outputs/${ASSET}.sha256" \
+              --title "ANS Sprint Workbench ${TAG}" \
+              --latest \
+              --notes-file outputs/release-notes.md
+          fi
+
+          cat outputs/release-notes.md >> "$GITHUB_STEP_SUMMARY"

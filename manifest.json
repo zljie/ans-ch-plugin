@@ -18,6 +18,7 @@
     "workflow",
     "tools"
   ],
+  "repository": "https://github.com/zljie/ans-ch-plugin",
   "page": {
     "apiVersion": 1,
     "entry": "page/index.mjs",
