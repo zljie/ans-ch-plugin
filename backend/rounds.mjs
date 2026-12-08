@@ -1,5 +1,5 @@
 import {deskMode,deskState,deskNeedsPoll,deskView,receiptView,resolveCommand,legacyItem,legacyOption,relayFor,classify,needsAck,bindNativeQuestions} from "./decisions.mjs";
-import { readBindings, resolveRoleBinding, resolveSeatHandle, codexhostDataDir } from "./harness.mjs";
+import { readBindings, resolveRoleBinding, resolveSeatHandle, codexhostDataDir, listHostRoles } from "./harness.mjs";
 import {
   sanitizeNoticeText,
   stripGroupMentionLinks,
@@ -319,15 +319,129 @@ function detectLocalPlaywrightCore() {
   }
   return "";
 }
+const THINKING_RANK = { "": 0, none: 0, minimal: 1, low: 2, medium: 3, high: 4, xhigh: 5, max: 6 };
+const WARM_REUSE_MAX_DEPTH = 3; // Up to 4 sequential slices on 1 warm thread (depth 0..3)
+
+function thinkingRank(value) {
+  return THINKING_RANK[String(value || "").trim().toLowerCase()] ?? 0;
+}
+function hasConfiguredBinding(b) {
+  return !!(b && (b.hostRole || b.harness || b.model || b.thinking));
+}
+export function isUiGoalRound(round) {
+  const rootRound = round?.[parent] || round;
+  const req = String(rootRound?.team?.packet?.request || "").trim();
+  const signals = Array.isArray(rootRound?.team?.triage?.signals)
+    ? rootRound.team.triage.signals
+    : [];
+  return (
+    signals.includes("ui_flow") ||
+    /(2\.5D|canvas|浏览器|前端|界面|页面|视觉|游戏|UI|Web|HTML|视口)/i.test(req)
+  );
+}
+export function isUiFoundationTask(r, j) {
+  if (!r || !j || j.kind !== "build" || j.role !== "developer_agent" || !j.task)
+    return false;
+  if (!isUiGoalRound(r)) return false;
+  const orderedTasks = Array.isArray(r.tasks) && r.tasks.length
+    ? r.tasks
+    : Object.keys(r.work || {});
+  const devRoleOf = (tid) => {
+    const specRole = r.implementation?.[tid]?.role;
+    if (specRole) return specRole;
+    const job = r.jobs?.[r.work?.[tid]];
+    return job?.role || "";
+  };
+  const firstDevTask = orderedTasks.find((tid) => devRoleOf(tid) === "developer_agent");
+  if (!firstDevTask || firstDevTask !== j.task) return false;
+  const deps = Array.isArray(r.implementation?.[j.task]?.depends)
+    ? r.implementation[j.task].depends
+    : [];
+  return !deps.some((d) => devRoleOf(d) === "developer_agent");
+}
+export function resolveBuildRuntimeBinding(src, r, j, roleId, hostRolesOverride = null) {
+  const baseBinding = resolveRoleBinding(src, roleId);
+  if (!isUiFoundationTask(r, j)) {
+    return { binding: baseBinding, routedFromRole: "", routeReason: "" };
+  }
+  const archBinding = resolveRoleBinding(src, "architect_agent");
+  if (!hasConfiguredBinding(archBinding)) {
+    return { binding: baseBinding, routedFromRole: "", routeReason: "" };
+  }
+  const hostRoles = Array.isArray(hostRolesOverride) ? hostRolesOverride : listHostRoles();
+  const profileOf = (b) => {
+    const meta = b?.hostRole ? hostRoles.find((h) => h.slug === b.hostRole) : null;
+    return {
+      harness: b?.harness || meta?.harnessId || "codex",
+      model: b?.model || meta?.model || "",
+      thinking: b?.thinking || meta?.thinkingOptionId || "",
+    };
+  };
+  const devProf = profileOf(baseBinding);
+  const archProf = profileOf(archBinding);
+  const sameTier =
+    devProf.harness === archProf.harness &&
+    devProf.model === archProf.model &&
+    devProf.thinking === archProf.thinking;
+  if (sameTier) {
+    return { binding: baseBinding, routedFromRole: "", routeReason: "" };
+  }
+  const archRank = thinkingRank(archProf.thinking);
+  const devRank = thinkingRank(devProf.thinking);
+  const shouldEscalate =
+    (archProf.model && devProf.model && archProf.model !== devProf.model && archRank >= devRank) ||
+    (archProf.model === devProf.model && archRank > devRank) ||
+    (!devProf.model && !!archProf.model);
+  if (!shouldEscalate) {
+    return { binding: baseBinding, routedFromRole: "", routeReason: "" };
+  }
+  return {
+    binding: archBinding,
+    routedFromRole: "architect_agent",
+    routeReason: "ui_visual_foundation",
+  };
+}
+export function findWarmBuildCandidate(r, j) {
+  if (!r || !j || j.kind !== "build" || j.worktree) return null;
+  if (!["developer_agent", "database_agent"].includes(j.role)) return null;
+  const all = Object.values(r.jobs || {});
+  const busyThreads = new Set(
+    all
+      .filter((x) => x && x.key !== j.key && x.thread && (x.status === "running" || x.dispatching))
+      .map((x) => x.thread),
+  );
+  // Group jobs by thread to find the latest job on each thread; never reuse a thread whose latest turn errored.
+  const latestByThread = new Map();
+  for (const x of all) {
+    if (!x || x.key === j.key || !x.thread) continue;
+    const prev = latestByThread.get(x.thread);
+    const xStamp = String(x.finished || x.startedAt || x.created || "");
+    const pStamp = prev ? String(prev.finished || prev.startedAt || prev.created || "") : "";
+    if (!prev || xStamp >= pStamp) latestByThread.set(x.thread, x);
+  }
+  const candidates = [];
+  for (const latest of latestByThread.values()) {
+    if (latest.kind !== "build" || latest.status !== "done" || latest.worktree) continue;
+    if (busyThreads.has(latest.thread)) continue;
+    if ((latest.reuseDepth || 0) >= WARM_REUSE_MAX_DEPTH) continue;
+    if (latest.role !== j.role) continue;
+    if ((latest.hostRole || "") !== (j.hostRole || "")) continue;
+    if ((latest.harness || "") !== (j.harness || "")) continue;
+    if ((latest.model || "") !== (j.model || "")) continue;
+    if ((latest.thinking || "") !== (j.thinking || "")) continue;
+    candidates.push(latest);
+  }
+  candidates.sort((a, b) =>
+    String(b.finished || b.created || "").localeCompare(String(a.finished || a.created || "")),
+  );
+  return candidates[0] || null;
+}
 export function formatOriginalIntentBlock(round, maxChars = 1500) {
   const rootRound = round?.[parent] || round;
   const req = String(rootRound?.team?.packet?.request || "").trim();
-  const signals = Array.isArray(rootRound?.team?.triage?.signals) ? rootRound.team.triage.signals : [];
   if (!req) return "";
   const clipped = req.length > maxChars ? req.slice(0, maxChars) + "…(已截断，完整原文见迭代记录)" : req;
-  const isUiGoal =
-    signals.includes("ui_flow") ||
-    /(2\.5D|canvas|浏览器|前端|界面|页面|视觉|游戏|UI|Web|HTML|视口)/i.test(req);
+  const isUiGoal = isUiGoalRound(round);
   const lines = [
     "[ANS V2 用户原始诉求与体验防稀释锚点]",
     "以下为用户原始需求原文，所有拆解、开发与测试必须直接对标其中每项核心体验与视觉标准，严禁在多层转译中降级或偷换概念：",
@@ -358,7 +472,15 @@ async function launch(src, r, j, journal, host, ansSourceDir = "") {
   const roleId = jobRoleId(j);
   if (roleId && !j.role) j.role = roleId;
   if (roleId && !j.runtimeBound) {
-    const binding = resolveRoleBinding(src, roleId);
+    const resolved =
+      j.kind === "build"
+        ? resolveBuildRuntimeBinding(src, r, j, roleId)
+        : { binding: resolveRoleBinding(src, roleId), routedFromRole: "", routeReason: "" };
+    const binding = resolved.binding;
+    if (resolved.routedFromRole) {
+      j.routedFromRole = resolved.routedFromRole;
+      j.routeReason = resolved.routeReason;
+    }
     if (binding.hostRole) j.hostRole = binding.hostRole;
     if (binding.harness) j.harness = binding.harness;
     if (binding.model) j.model = binding.model;
@@ -374,6 +496,22 @@ async function launch(src, r, j, journal, host, ansSourceDir = "") {
         j.requestId.slice(0, 6);
     }
     j.runtimeBound = true;
+  }
+  if (
+    j.routedFromRole === "architect_agent" &&
+    j.routeReason === "ui_visual_foundation" &&
+    !j.uiFoundationHintInjected &&
+    typeof j.prompt === "string"
+  ) {
+    j.prompt = injectPromptContext(
+      j.prompt,
+      [
+        "[ANS V2.1 UI 视觉基座升级路由]",
+        "本任务为前端/视觉可玩基座（首个垂直切片），工作台已自动路由至架构级高档位模型执行。",
+        "请一次交付高完成度视觉美学、真实立体/层次渲染与清晰的模块化分层（例如将渲染引擎、核心规则、关卡/数据与存储分离），使后续切片的经济模型开发角色只需沿既定接口扩充内容即可保持同等视觉品质。",
+      ].join("\n"),
+    );
+    j.uiFoundationHintInjected = true;
   }
   if (
     ["pm", "architect", "build", "test"].includes(j.kind) &&
@@ -464,11 +602,48 @@ async function launch(src, r, j, journal, host, ansSourceDir = "") {
       }
     } catch { /* Non-fatal recall failure must never block job dispatch. */ }
   }
+  const warmPrev =
+    typeof host.continue === "function" ? findWarmBuildCandidate(r, j) : null;
+  if (warmPrev && !j.warmContextInjected && typeof j.prompt === "string") {
+    j.prompt = injectPromptContext(
+      j.prompt,
+      [
+        "[ANS V2.1 热会话接续]",
+        `你已在当前会话中完成前置切片 ${warmPrev.task || "前序任务"}，仓库目录结构、已写源码与契约背景均保留在上下文中。`,
+        `请勿从头全量重读未变更的历史文件；仅增量读取本任务（${j.task || "当前任务"}）要求及上游新增变更（如测试角色刚落盘的黑盒验收套件），直接接续编码、运行真实测试并按要求留存证据与推进任务状态。`,
+      ].join("\n"),
+    );
+    j.warmContextInjected = true;
+  }
   firstAttempt(j,now());
   j.dispatching = true;
   save(src, r, journal); // Store the request ID and exact payload before calling the Host.
   try {
-    j.thread = await host.start(src.root, j, j.parent || undefined);
+    if (warmPrev && typeof host.continue === "function") {
+      try {
+        const cont = await host.continue(src.root, warmPrev.thread, {
+          ...j,
+          previousTurnId: warmPrev.completedTurnId || "",
+        });
+        j.thread = cont?.threadId || warmPrev.thread;
+        j.reusedThread = true;
+        j.reusedFromJob = warmPrev.key;
+        j.reusedFromTask = warmPrev.task || "";
+        j.reuseDepth = (warmPrev.reuseDepth || 0) + 1;
+        j.previousTurnId = cont?.previousTurnId || warmPrev.completedTurnId || "";
+        if (cont?.turnId) j.expectedTurnId = cont.turnId;
+      } catch (contErr) {
+        j.warmReuseFallback = String(contErr?.message || contErr).slice(0, 240);
+        delete j.reusedThread;
+        delete j.reusedFromJob;
+        delete j.reusedFromTask;
+        delete j.previousTurnId;
+        delete j.expectedTurnId;
+        j.thread = await host.start(src.root, j, j.parent || undefined);
+      }
+    } else {
+      j.thread = await host.start(src.root, j, j.parent || undefined);
+    }
     j.status = "running";
     if (j.timingVersion) j.startedAt ||= now();
     delete j.error;
@@ -860,6 +1035,8 @@ function publicRound(src, r, v, child = false, shared = joined(r), at = Date.par
         ...(roleId ? {role:roleId} : {}),
         ...(effectiveHostRole ? {hostRole:effectiveHostRole} : {}),
         ...(effectiveWorktree ? {worktree:effectiveWorktree} : {}),
+        ...(job.reusedThread ? {reusedThread:true, reusedFromTask:job.reusedFromTask || ""} : {}),
+        ...(job.routedFromRole ? {routedFromRole:job.routedFromRole, routeReason:job.routeReason || ""} : {}),
         ...(job.error !== undefined ? {error:job.error} : {}),
         ...(job.summary !== undefined ? {summary:job.summary} : {}),
         ...(job.evidence !== undefined ? {evidence:job.evidence} : {}),
@@ -3007,14 +3184,23 @@ export function roundService(host, extensionDir, dataDir = "") {
       saveR();
       return;
     }
-    if (snap.usage) j.usage = snap.usage;
+    const turnId = snap.turn?.turnId || "";
+    const waitingNewTurn =
+      !!j.reusedThread &&
+      ((!!j.previousTurnId && turnId === j.previousTurnId) ||
+        (!!j.expectedTurnId &&
+          !!turnId &&
+          turnId !== j.expectedTurnId &&
+          !["failed", "cancelled", "canceled", "interrupted"].includes(snap.status)));
+    if (snap.usage && !waitingNewTurn) j.usage = snap.usage;
     j.checked = Date.now();
     r.lastError = "";
     j.waitingFor = waitingFor(snap);
     if (
-      ((j.waitingFor && !["failed","cancelled","canceled","completed","interrupted"].includes(snap.status)) ||
+      waitingNewTurn ||
+      (((j.waitingFor && !["failed","cancelled","canceled","completed","interrupted"].includes(snap.status)) ||
         ["running", "pending", "idle"].includes(snap.status)) &&
-      snap.result?.availability !== "available"
+      snap.result?.availability !== "available")
     ) {
       saveR();
       return;
@@ -3159,6 +3345,7 @@ export function roundService(host, extensionDir, dataDir = "") {
         ];
         r.phase = "review";
       }
+      if (snap.turn?.turnId) j.completedTurnId = snap.turn.turnId;
       j.status = "done";
       j.finished = now();
       delete j.waitingFor;

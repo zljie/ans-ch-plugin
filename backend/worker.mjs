@@ -18,7 +18,13 @@ const stop = startEngine({
   stableRead: (params, dir) => bridge("stableRead", [params,dir]),
   handle: (name, fn) => handlers.set(name, fn),
 }, workerData.customDiscover ? () => bridge("discover", []) : undefined,
-workerData.customHost ? Object.fromEntries(["start", "send", "messages", "result", "archive", "groupList", "groupRead", "groupPost", "groupRebind"].map(name => [name, (...args) => bridge(name, args)])) : undefined,
+workerData.customHost
+  ? Object.fromEntries(
+      ["start", "continue", "send", "messages", "result", "archive", "groupList", "groupRead", "groupPost", "groupRebind"]
+        .filter((name) => !Array.isArray(workerData.customHostMethods) || workerData.customHostMethods.includes(name))
+        .map((name) => [name, (...args) => bridge(name, args)]),
+    )
+  : undefined,
 workerData.readOnly);
 
 parentPort.on("message", async (m) => {

@@ -176,10 +176,43 @@ const array = (x) =>
 const unique = (xs) => [...new Set(xs)];
 const byTime = (a, b) =>
   String(a.time || "").localeCompare(String(b.time || ""));
+const DECISION_ADR_RE = /^wiki\/decisions\/DEC-[^/]+\.md$/;
+const FRONTMATTER_RE = /^---\n([\s\S]*?)\n---(\n|$)/;
+const RETROFILL_FM_LINE_RE = /^(?:outcome_status|updated_at)[ \t]*:.*$/;
+const RETROFILL_SECTION_RE = /(?:^|\n)## Outcome Retrofill[ \t]*(?:\n[\s\S]*?)?(?=\n#+[ \t]+|$)/g;
+
+export function canonicalDecisionText(ref, raw) {
+  if (!DECISION_ADR_RE.test(ref) || typeof raw !== "string") return raw;
+  let text = raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const match = FRONTMATTER_RE.exec(text);
+  if (match) {
+    const header = match[1]
+      .split("\n")
+      .filter((line) => !RETROFILL_FM_LINE_RE.test(line))
+      .join("\n");
+    const body = text.slice(match[0].length);
+    text = `---\n${header}\n---${match[2]}${body}`;
+  }
+  text = text.replace(RETROFILL_SECTION_RE, "");
+  text = text.replace(/\n{3,}/g, "\n\n").trim();
+  return text ? text + "\n" : "";
+}
+
+function inputHashMatches(src, ref, expected) {
+  if (src.digest(ref) === expected) return true;
+  if (DECISION_ADR_RE.test(ref)) {
+    const raw = src.read(ref);
+    if (typeof raw === "string" && hash(canonicalDecisionText(ref, raw)) === expected) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function validGreenRun(src, task, g) {
   return (
     g.task === task &&
-    g.phase === "green" &&
+    (g.phase === "green" || g.phase === "verify") &&
     g.valid === true &&
     g.result === "PASS" &&
     g.exit_code === 0 &&
@@ -191,7 +224,7 @@ function validGreenRun(src, task, g) {
       (i) =>
         i && typeof i.path === "string" && typeof i.sha256 === "string" &&
         /^[a-f0-9]{64}$/.test(i.sha256) &&
-        src.digest(i.path) === i.sha256,
+        inputHashMatches(src, i.path, i.sha256),
     )
   );
 }
@@ -321,7 +354,7 @@ export function projectView(src) {
       .filter(([, o]) => o?.task === id);
     const greens = records
       .map(([, o]) => o)
-      .filter((o) => o.phase === "green")
+      .filter((o) => o.phase === "green" || o.phase === "verify")
       .sort((a, b) => String(a.started_at).localeCompare(String(b.started_at)));
     const green = greens.at(-1) || {};
     const current = !!validGreenRun(src,id,green);

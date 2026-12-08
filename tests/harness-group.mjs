@@ -3,10 +3,17 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { activate } from "../backend/index.mjs";
 import { techTasks } from "../backend/round-plan.mjs";
-import { formatOriginalIntentBlock } from "../backend/rounds.mjs";
+import {
+  formatOriginalIntentBlock,
+  resolveBuildRuntimeBinding,
+  findWarmBuildCandidate,
+} from "../backend/rounds.mjs";
+import { canonicalDecisionText, disk, hash, projectView } from "../backend/project.mjs";
+import { computeIterationMetrics, retrofillDecisionOutcomes } from "../backend/evolution.mjs";
 import {
   BUILTIN_AVATARS,
   DEFAULT_ROLE_PRESETS,
@@ -1252,6 +1259,638 @@ test("ANS V2 guardrails: reject horizontal RED wall & micro-task explosion, acce
   });
   assert.match(cliBlock, /\[ANS V2 用户原始诉求与体验防稀释锚点\]/);
   assert.doesNotMatch(cliBlock, /\[ANS V2 前端视觉与真实浏览器门禁\]/);
+});
+
+test("ANS V2.1: verify-phase evidence, ADR Outcome Retrofill canonical hash parity, UI T1 routing, and warm thread reuse", async () => {
+  // 1. Canonical ADR decision hashing ignores Outcome Retrofill bookkeeping but catches real decision edits
+  const adrRef = "wiki/decisions/DEC-ITER-1-AAA12345.md";
+  const adrBefore = [
+    "---",
+    "id: DEC-ITER-1-AAA12345",
+    "type: adr",
+    "title: 方案拍板",
+    "status: accepted",
+    "goal: GOAL-001",
+    "outcome_status: pending",
+    "created_at: '2026-12-08'",
+    "updated_at: '2026-12-08'",
+    "---",
+    "# Context",
+    "",
+    "构建 10 层 2.5D 魔塔。",
+    "",
+    "# Decision",
+    "",
+    "- **采纳选项**：`B` · 均衡方案",
+    "",
+    "## Outcome Retrofill",
+    "",
+    "- 待本目标完成独立回归或人工 Review 后自动回填结果。",
+    "",
+    "# Related WorkItems",
+    "",
+    "- Goal: `GOAL-001`",
+    "",
+  ].join("\n");
+  const adrAfterRetrofill = adrBefore
+    .replace("outcome_status: pending", "outcome_status: validated")
+    .replace("updated_at: '2026-12-08'", "updated_at: '2026-12-09'")
+    .replace(
+      "- 待本目标完成独立回归或人工 Review 后自动回填结果。",
+      "- [2026-12-09 01:00Z] 阶段 `independent-regression` · 实测结论：**PASS**",
+    );
+  const adrTampered = adrAfterRetrofill.replace("均衡方案", "篡改后的激进方案");
+
+  const canonBefore = canonicalDecisionText(adrRef, adrBefore);
+  const canonAfter = canonicalDecisionText(adrRef, adrAfterRetrofill);
+  const canonTampered = canonicalDecisionText(adrRef, adrTampered);
+  assert.equal(canonBefore, canonAfter, "Outcome Retrofill must not change canonical ADR hash");
+  assert.notEqual(canonBefore, canonTampered, "Real decision edit must change canonical ADR hash");
+
+  // 2. Cross-language SHA-256 parity against real AI-Native-Scrum evidence.py (when sibling repo is present)
+  const siblingAns = path.resolve(base, "../../AI-Native-Scrum/codexhost_task_board");
+  const ansCandidates = [siblingAns, path.resolve(base, "../AI-Native-Scrum")];
+  const ansWithInit = ansCandidates.find((d) => fs.existsSync(path.join(d, "initdir.sh")));
+  if (ansWithInit) {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ans-v21-parity-"));
+    try {
+      const embedded = extractInitdirFiles(path.join(ansWithInit, "initdir.sh"));
+      const evScript = embedded[".ai/tools/evidence.py"];
+      assert.ok(evScript, "initdir.sh embeds evidence.py");
+      const evPath = path.join(tmp, "evidence.py");
+      fs.writeFileSync(evPath, evScript);
+      fs.mkdirSync(path.join(tmp, "wiki/decisions"), { recursive: true });
+      fs.writeFileSync(path.join(tmp, adrRef), adrBefore);
+      const pyHashBefore = execFileSync(
+        "python3",
+        [
+          "-c",
+          "import importlib.util,pathlib,sys;s=importlib.util.spec_from_file_location('e',sys.argv[1]);m=importlib.util.module_from_spec(s);s.loader.exec_module(m);print(m.digest_inputs(pathlib.Path(sys.argv[2]).resolve(),[sys.argv[3]])[sys.argv[3]])",
+          evPath,
+          tmp,
+          adrRef,
+        ],
+        { encoding: "utf8" },
+      ).trim();
+      assert.equal(
+        pyHashBefore,
+        hash(canonBefore),
+        "Python evidence.py and Node project.mjs must compute byte-for-byte identical ADR canonical SHA-256",
+      );
+      fs.writeFileSync(path.join(tmp, adrRef), adrAfterRetrofill);
+      const pyHashAfter = execFileSync(
+        "python3",
+        [
+          "-c",
+          "import importlib.util,pathlib,sys;s=importlib.util.spec_from_file_location('e',sys.argv[1]);m=importlib.util.module_from_spec(s);s.loader.exec_module(m);print(m.digest_inputs(pathlib.Path(sys.argv[2]).resolve(),[sys.argv[3]])[sys.argv[3]])",
+          evPath,
+          tmp,
+          adrRef,
+        ],
+        { encoding: "utf8" },
+      ).trim();
+      assert.equal(pyHashAfter, pyHashBefore, "Python evidence.py hash must stay stable after Outcome Retrofill");
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+
+  // 3. projectView recognizes phase="verify" evidence and survives Outcome Retrofill on DEC-*.md
+  const s = makeSandbox();
+  try {
+    fs.writeFileSync(
+      path.join(s.root, "raw/goals/GOAL-001.md"),
+      "---\nid: GOAL-001\nstatus: approved\ngoal_owner: Owner\napproval:\n  by: Owner\n  at: 2026-12-08\n  ref: chat\n---\n# Goal\n## GSC-01\n可玩验证\n## Acceptance Record\n| At | Scope | Decision | By | Ref |\n|---|---|---|---|---|\n",
+    );
+    fs.writeFileSync(
+      path.join(s.root, "wiki/workitems/STORY-001.md"),
+      [
+        "---",
+        "id: STORY-001",
+        "status: ready",
+        "goal_success_criteria: [GOAL-001#GSC-01]",
+        "---",
+        "# Story",
+        "## AC-01",
+        "可运行",
+        "```json requirement-contract",
+        JSON.stringify({ links: { "AC-01": { goal: ["GOAL-001#GSC-01"], tests: ["TC-P-01"] } } }),
+        "```",
+      ].join("\n"),
+    );
+    fs.writeFileSync(
+      path.join(s.root, "wiki/workitems/TASK-001.md"),
+      [
+        "---",
+        "id: TASK-001",
+        "status: review",
+        "parent_story: STORY-001",
+        "goal_success_criteria: [GOAL-001#GSC-01]",
+        "acceptance_criteria: [AC-01]",
+        "agent_role: developer_agent",
+        "required_evidence: []",
+        "---",
+        "# Task 1",
+      ].join("\n"),
+    );
+    fs.mkdirSync(path.join(s.root, "wiki/decisions"), { recursive: true });
+    fs.mkdirSync(path.join(s.root, "src"), { recursive: true });
+    fs.mkdirSync(path.join(s.root, "tests"), { recursive: true });
+    fs.mkdirSync(path.join(s.root, "raw/evidence/TASK-001"), { recursive: true });
+    fs.writeFileSync(path.join(s.root, "src/app.mjs"), "export const ok = true;\n");
+    fs.writeFileSync(path.join(s.root, "tests/app.test.mjs"), "import '../src/app.mjs';\n");
+    fs.writeFileSync(path.join(s.root, adrRef), adrBefore);
+    const logRel = "raw/evidence/TASK-001/20261208T010000Z-verify.log";
+    const evRel = "raw/evidence/TASK-001/20261208T010000Z-verify.json";
+    fs.writeFileSync(path.join(s.root, logRel), "PASS 1\n");
+    const srcDisk = disk(s.root);
+    fs.writeFileSync(
+      path.join(s.root, evRel),
+      JSON.stringify({
+        task: "TASK-001",
+        phase: "verify",
+        valid: true,
+        result: "PASS",
+        exit_code: 0,
+        started_at: "2026-12-08T01:00:00Z",
+        log: logRel,
+        covers: ["STORY-001#TC-P-01"],
+        tests: [{ path: "tests/app.test.mjs", sha256: srcDisk.digest("tests/app.test.mjs") }],
+        inputs: [
+          { path: "src/app.mjs", sha256: srcDisk.digest("src/app.mjs") },
+          { path: adrRef, sha256: hash(canonBefore) },
+        ],
+      }),
+    );
+    const graphStub = {
+      schema: "work-graph/v1",
+      human_acceptance_inferred: false,
+      generated_at: "2026-12-08T01:00:00Z",
+      findings: [],
+      nodes: [
+        { id: "goal:GOAL-001", kind: "goal", ref: "raw/goals/GOAL-001.md" },
+        { id: "workitem:STORY-001", kind: "workitem", ref: "wiki/workitems/STORY-001.md" },
+        { id: "workitem:TASK-001", kind: "workitem", ref: "wiki/workitems/TASK-001.md" },
+        { id: "evidence:TASK-001:1", kind: "evidence", ref: evRel },
+      ],
+      edges: [
+        { source: "workitem:TASK-001", target: "evidence:TASK-001:1", relation: "proved_by" },
+      ],
+    };
+    const stubSrc = { ...srcDisk, graph: () => graphStub };
+    const viewBefore = projectView(stubSrc);
+    assert.deepEqual(viewBefore.cards[0].gaps, [], "phase=verify with current hashes must produce zero gaps");
+    assert.equal(viewBefore.goals[0].coverage.valid, 1);
+
+    // Run real Outcome Retrofill on DEC-ITER-1-AAA12345.md -> must remain 0 gaps!
+    retrofillDecisionOutcomes(s.root, 1, "GOAL-001", {
+      stage: "independent-regression",
+      result: "PASS",
+      ref: "wiki/reviews/REV-GOAL-001-ITER-1-1.md",
+      summary: "全部通过",
+    });
+    const viewAfterRetro = projectView(stubSrc);
+    assert.deepEqual(
+      viewAfterRetro.cards[0].gaps,
+      [],
+      "Outcome Retrofill on DEC-*.md must NOT invalidate phase=verify evidence",
+    );
+
+    // Tampering with actual # Decision text MUST immediately trigger gap!
+    fs.writeFileSync(path.join(s.root, adrRef), adrTampered);
+    const viewTampered = projectView(stubSrc);
+    assert.ok(viewTampered.cards[0].gaps.length > 0, "Tampering with ADR decision body must invalidate evidence");
+
+    // 4. UI Hybrid Visual Foundation routing (architect tier escalation vs same-tier retention)
+    const hostRolesMock = [
+      { slug: "role-arch-high", harnessId: "codex", model: "gpt-6.2-sol", thinkingOptionId: "high" },
+      { slug: "role-dev-low", harnessId: "codex", model: "gpt-5.6-luna", thinkingOptionId: "low" },
+      { slug: "role-dev-high", harnessId: "codex", model: "gpt-6.2-sol", thinkingOptionId: "high" },
+    ];
+    fs.mkdirSync(path.join(s.root, ".ai"), { recursive: true });
+    // Hybrid team: arch=high, dev=low
+    fs.writeFileSync(
+      path.join(s.root, ".ai/runtime-bindings.json"),
+      JSON.stringify({
+        roleBindings: {
+          architect_agent: { hostRole: "role-arch-high" },
+          developer_agent: { hostRole: "role-dev-low" },
+        },
+      }),
+    );
+    const uiLane = {
+      team: {
+        packet: { request: "构建 2.5D 10 层魔塔 Canvas 浏览器游戏" },
+        triage: { signals: ["ui_flow", "business_rule"] },
+      },
+      tasks: ["TASK-001", "TASK-002", "TASK-003"],
+      implementation: {
+        "TASK-001": { role: "developer_agent", depends: [] },
+        "TASK-002": { role: "test_agent", depends: ["TASK-001"] },
+        "TASK-003": { role: "developer_agent", depends: ["TASK-002"] },
+      },
+    };
+    const rT1 = resolveBuildRuntimeBinding(
+      srcDisk,
+      uiLane,
+      { kind: "build", role: "developer_agent", task: "TASK-001" },
+      "developer_agent",
+      hostRolesMock,
+    );
+    assert.equal(rT1.routedFromRole, "architect_agent");
+    assert.equal(rT1.routeReason, "ui_visual_foundation");
+    assert.equal(rT1.binding.hostRole, "role-arch-high");
+
+    // Downstream T3 must stay on eco developer_agent!
+    const rT3 = resolveBuildRuntimeBinding(
+      srcDisk,
+      uiLane,
+      { kind: "build", role: "developer_agent", task: "TASK-003" },
+      "developer_agent",
+      hostRolesMock,
+    );
+    assert.equal(rT3.routedFromRole, "");
+    assert.equal(rT3.binding.hostRole, "role-dev-low");
+
+    // Non-UI goal must keep T1 on developer_agent!
+    const cliLane = {
+      ...uiLane,
+      team: { packet: { request: "实现后台对账 CLI 工具" }, triage: { signals: ["business_rule"] } },
+    };
+    const rCliT1 = resolveBuildRuntimeBinding(
+      srcDisk,
+      cliLane,
+      { kind: "build", role: "developer_agent", task: "TASK-001" },
+      "developer_agent",
+      hostRolesMock,
+    );
+    assert.equal(rCliT1.routedFromRole, "");
+    assert.equal(rCliT1.binding.hostRole, "role-dev-low");
+
+    // Same-tier Full High team: arch=high, dev=high -> keep T1 on developer_agent so T1..T5 share 1 warm thread!
+    fs.writeFileSync(
+      path.join(s.root, ".ai/runtime-bindings.json"),
+      JSON.stringify({
+        roleBindings: {
+          architect_agent: { hostRole: "role-arch-high" },
+          developer_agent: { hostRole: "role-dev-high" },
+        },
+      }),
+    );
+    const rSameTier = resolveBuildRuntimeBinding(
+      srcDisk,
+      uiLane,
+      { kind: "build", role: "developer_agent", task: "TASK-001" },
+      "developer_agent",
+      hostRolesMock,
+    );
+    assert.equal(rSameTier.routedFromRole, "");
+    assert.equal(rSameTier.binding.hostRole, "role-dev-high");
+
+    // 5. Cross-slice warm thread candidate matching, isolation, error exclusion, and max depth cap
+    const warmLane = {
+      jobs: {
+        j1: {
+          key: "j1", kind: "build", task: "TASK-001", role: "developer_agent",
+          hostRole: "role-arch-high", status: "done", thread: "thr-t1",
+          finished: "2026-12-08T01:00:00Z", reuseDepth: 0, completedTurnId: "turn-1",
+        },
+        j2: {
+          key: "j2", kind: "build", task: "TASK-002", role: "test_agent",
+          hostRole: "role-test-high", status: "done", thread: "thr-t2",
+          finished: "2026-12-08T01:05:00Z", reuseDepth: 0, completedTurnId: "turn-2",
+        },
+        j3: {
+          key: "j3", kind: "build", task: "TASK-003", role: "developer_agent",
+          hostRole: "role-dev-low", status: "done", thread: "thr-eco",
+          finished: "2026-12-08T01:10:00Z", reuseDepth: 0, completedTurnId: "turn-3",
+        },
+      },
+    };
+    // T4 (role-dev-low) reuses thr-eco (NOT thr-t1 which had role-arch-high, and NOT thr-t2 test_agent)
+    const candT4 = findWarmBuildCandidate(warmLane, {
+      key: "j4", kind: "build", task: "TASK-004", role: "developer_agent", hostRole: "role-dev-low",
+    });
+    assert.equal(candT4?.thread, "thr-eco");
+    assert.equal(candT4?.task, "TASK-003");
+    // test_agent never reuses threads
+    assert.equal(
+      findWarmBuildCandidate(warmLane, {
+        key: "jTest", kind: "build", task: "TASK-009", role: "test_agent", hostRole: "role-test-high",
+      }),
+      null,
+    );
+    // Worktree job never reuses threads
+    assert.equal(
+      findWarmBuildCandidate(warmLane, {
+        key: "jWt", kind: "build", task: "TASK-004", role: "developer_agent", hostRole: "role-dev-low", worktree: "ans/iter-1",
+      }),
+      null,
+    );
+    // Max depth cap (depth 3 = 4 slices on same thread -> stops reusing)
+    warmLane.jobs.j4 = {
+      key: "j4", kind: "build", task: "TASK-004", role: "developer_agent",
+      hostRole: "role-dev-low", status: "done", thread: "thr-eco",
+      finished: "2026-12-08T01:15:00Z", reuseDepth: 3, completedTurnId: "turn-4",
+    };
+    assert.equal(
+      findWarmBuildCandidate(warmLane, {
+        key: "j5", kind: "build", task: "TASK-005", role: "developer_agent", hostRole: "role-dev-low",
+      }),
+      null,
+      "Must roll over to a fresh thread after 4 slices (reuseDepth >= 3)",
+    );
+    // Errored latest turn on thread excludes that thread from reuse
+    warmLane.jobs.j4.reuseDepth = 1;
+    warmLane.jobs.j4.status = "error";
+    assert.equal(
+      findWarmBuildCandidate(warmLane, {
+        key: "j5", kind: "build", task: "TASK-005", role: "developer_agent", hostRole: "role-dev-low",
+      }),
+      null,
+      "Must not reuse a thread whose latest turn errored",
+    );
+
+    // 6. computeIterationMetrics deduplicates tokens across warm-reused jobs sharing a threadId
+    const metrics = computeIterationMetrics(s.root, {
+      number: 1,
+      phase: "review",
+      jobs: {},
+      lanes: {
+        "GOAL-001": {
+          jobs: {
+            a: { role: "developer_agent", thread: "thr-shared", usage: { totalTokens: 100000 } },
+            b: { role: "developer_agent", thread: "thr-shared", reusedThread: true, usage: { totalTokens: 180000 } },
+            c: { role: "test_agent", thread: "thr-test", usage: { totalTokens: 50000 } },
+          },
+        },
+      },
+    });
+    assert.equal(metrics.totalTokens, 230000, "Must take max cumulative tokens per shared threadId instead of double-counting");
+    assert.equal(metrics.warmReusedJobs, 1);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test("ANS V2.1 end-to-end: rounds.mjs escalates UI T1 to architect tier, reuses warm eco thread across T3->T4 with stale-turn guard, and falls back on THREAD_BUSY for T5", async () => {
+  const s = makeSandbox();
+  try {
+    // Write fake CodexHost role specs for hybrid tier resolution (arch=high, dev=low)
+    const rolesDir = path.join(s.codexDataDir, "roles");
+    fs.mkdirSync(rolesDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(rolesDir, "v21-arch-high.md"),
+      "---\nname: V21 Arch\nharnessId: codex\nmodel: gpt-6.2-sol\nthinkingOptionId: high\n---\nArch\n",
+    );
+    fs.writeFileSync(
+      path.join(rolesDir, "v21-dev-low.md"),
+      "---\nname: V21 Dev\nharnessId: codex\nmodel: gpt-5.6-luna\nthinkingOptionId: low\n---\nDev\n",
+    );
+    fs.writeFileSync(
+      path.join(rolesDir, "v21-test-high.md"),
+      "---\nname: V21 Test\nharnessId: codex\nmodel: gpt-6.2-sol\nthinkingOptionId: high\n---\nTest\n",
+    );
+    fs.mkdirSync(path.join(s.root, "reports/test-results"), { recursive: true });
+    for (const f of ["t1.md", "t2.md", "t3.md", "t4.md", "t5.md"]) {
+      fs.writeFileSync(path.join(s.root, "reports/test-results", f), "ok\n");
+    }
+
+    const startLog = [];
+    const continueLog = [];
+    const threadState = new Map();
+    let seq = 0;
+
+    const customHost = {
+      async start(_root, job) {
+        seq++;
+        const id = "thr-v21-" + seq;
+        const turnId = "turn-" + seq + "-1";
+        startLog.push({ id, kind: job.kind, task: job.task, role: job.role, hostRole: job.hostRole, prompt: job.prompt });
+        let output;
+        if (job.kind === "adviser") {
+          output = {
+            finding: "UI 2.5D 魔塔评估完成",
+            advice: "采用垂直可玩切片并保留立体视觉标准",
+            check: "1280x800 与 1440x900 浏览器实测通过",
+          };
+        } else if (job.kind === "synthesis") {
+          output = {
+            goal: {
+              title: "2.5D 魔塔",
+              outcome: "可玩的 10 层 2.5D 魔塔",
+              scope: "Canvas + 战斗 + 存档",
+              constraints: "零外部依赖",
+              success: "双视口浏览器通关",
+            },
+            options: [
+              { id: "A", title: "最小原型", outcome: "先跑通 3 层", scope: "3F", tradeoff: "内容少", verify: "浏览器通过", roles: ["product_agent"] },
+              { id: "B", title: "垂直切片", outcome: "10 层可玩切片", scope: "10F", tradeoff: "均衡稳健", verify: "双视口浏览器通关", roles: ["product_agent"] },
+              { id: "C", title: "完整强化", outcome: "全功能扩展", scope: "10F+", tradeoff: "周期较长", verify: "全量回归通过", roles: ["product_agent"] },
+            ],
+            recommended: "B",
+            reason: "均衡质量与节奏",
+            revisionNote: "V2.1 首版方案",
+          };
+        } else if (job.kind === "pm") {
+          const [g] = JSON.parse(job.prompt.split("\n").findLast((s) => s.startsWith("[{")));
+          output = {
+            stories: [
+              { key: "S1", goal: g.id, title: "视觉与探索", area: "UI", ac: "真 2.5D", positive: "可玩", negative: "撞墙阻拦", surface: "Canvas" },
+              { key: "S2", goal: g.id, title: "战斗与通关", area: "Game", ac: "确定性战斗", positive: "击败 Boss", negative: "战死重开", surface: "HUD" },
+            ],
+          };
+        } else if (job.kind === "architect") {
+          output = {
+            tasks: [
+              { key: "T1", story: "S1", role: "developer_agent", title: "2.5D 视觉基座", work: "渲染引擎", method: "浏览器校验", handoff: "交测试", priority: "P1", evidence: ["reports/test-results/t1.md"], depends: [] },
+              { key: "T2", story: "S1", role: "test_agent", title: "可执行黑盒规格", work: "E2E套件", method: "node --test", handoff: "交开发", priority: "P1", evidence: ["reports/test-results/t2.md"], depends: ["T1"] },
+              { key: "T3", story: "S2", role: "developer_agent", title: "战斗与图鉴", work: "战斗结算", method: "node --test", handoff: "交下切片", priority: "P1", evidence: ["reports/test-results/t3.md"], depends: ["T2"] },
+              { key: "T4", story: "S2", role: "developer_agent", title: "成长与10层", work: "10层通关", method: "node --test", handoff: "交下切片", priority: "P1", evidence: ["reports/test-results/t4.md"], depends: ["T3"] },
+              { key: "T5", story: "S2", role: "developer_agent", title: "存档与终局", work: "本地存档", method: "node --test", handoff: "交回归", priority: "P1", evidence: ["reports/test-results/t5.md"], depends: ["T4"] },
+            ],
+          };
+        } else if (job.kind === "build") {
+          const idx = job.task.slice(-1);
+          output = { outcome: "delivered", summary: job.task + " done", evidence: [`reports/test-results/t${idx}.md`] };
+        } else {
+          output = { ok: true };
+        }
+        threadState.set(id, {
+          turnId,
+          stalePollsLeft: 0,
+          output,
+          usage: { totalTokens: 10000 },
+        });
+        return id;
+      },
+      async continue(_root, threadId, job) {
+        continueLog.push({ threadId, task: job.task, role: job.role, hostRole: job.hostRole, prompt: job.prompt });
+        // Simulate THREAD_BUSY on T5 to test automatic fallback to host.start()
+        if (job.task === "TASK-005") {
+          throw Error("CodexHost：THREAD_BUSY");
+        }
+        const st = threadState.get(threadId);
+        const prevTurnId = st.turnId;
+        const nextTurnId = prevTurnId + "-cont";
+        // Simulate 1 stale poll returning the previous completed turn before new turn completes!
+        st.pendingNext = {
+          turnId: nextTurnId,
+          output: { outcome: "delivered", summary: job.task + " warm-reused", evidence: ["reports/test-results/t4.md"] },
+          usage: { totalTokens: 14500 },
+        };
+        st.stalePollsLeft = 1;
+        return { threadId, turnId: nextTurnId, delivery: "started", previousTurnId: prevTurnId };
+      },
+      async result(_root, id) {
+        const st = threadState.get(id);
+        if (st.pendingNext) {
+          if (st.stalePollsLeft > 0) {
+            st.stalePollsLeft--;
+            // Return the OLD completed turn snapshot — poll() MUST ignore this stale snapshot!
+            return {
+              threadId: id,
+              harnessId: "codex",
+              status: "completed",
+              turn: { turnId: st.turnId, status: "completed" },
+              result: { availability: "available", text: JSON.stringify(st.output) },
+              usage: st.usage,
+            };
+          }
+          st.turnId = st.pendingNext.turnId;
+          st.output = st.pendingNext.output;
+          st.usage = st.pendingNext.usage;
+          delete st.pendingNext;
+        }
+        return {
+          threadId: id,
+          harnessId: "codex",
+          status: "completed",
+          turn: { turnId: st.turnId, status: "completed" },
+          result: { availability: "available", text: JSON.stringify(st.output) },
+          usage: st.usage,
+        };
+      },
+      async send() {},
+      async messages(_root, id) { return { threadId: id, totalTurns: 0, turns: [] }; },
+      async archive() {},
+    };
+
+    const handlers2 = new Map();
+    const stop2 = activate(
+      {
+        dataDir: s.dataDir,
+        extensionDir: base,
+        handle: (name, fn) => handlers2.set(name, fn),
+        readSettings: async () => ({ projectDir: s.root }),
+      },
+      async () => [],
+      customHost,
+    );
+    const rpc2 = async (method, params = {}) => {
+      let res = await handlers2.get(method)(params);
+      while (res?.ansOperation) {
+        await new Promise((r) => setTimeout(r, 10));
+        const st = await handlers2.get("operationStatus")({ token: res.ansOperation, expectedRoot: params.expectedRoot });
+        if (st.state === "done") return st.value;
+        if (st.state === "error") throw Error(st.message);
+      }
+      return res;
+    };
+    try {
+      await rpc2("harnessSaveBindings", {
+        expectedRoot: s.root,
+        director: { hostRole: "v21-arch-high" },
+        roleBindings: {
+          product_agent: { hostRole: "v21-dev-low" },
+          architect_agent: { hostRole: "v21-arch-high" },
+          developer_agent: { hostRole: "v21-dev-low" },
+          test_agent: { hostRole: "v21-test-high" },
+        },
+      });
+      await rpc2("roundAction", { expectedRoot: s.root, number: 1, op: "open" });
+      await rpc2("roundAction", { expectedRoot: s.root, number: 1, op: "chat" });
+      await rpc2("roundAction", {
+        expectedRoot: s.root,
+        number: 1,
+        op: "teamRequest",
+        text: "构建 2.5D 10 层魔塔 Canvas 浏览器游戏",
+        token: "v21-e2e-1",
+        dispatchMode: "manual",
+        roles: ["product_agent"],
+      });
+      for (let i = 0; i < 15; i++) {
+        const b = await rpc2("read", { number: 1 });
+        if (b.round?.team?.phase === "choice") break;
+        await rpc2("roundTick", { expectedRoot: s.root, number: 1 });
+      }
+      const ch = await rpc2("read", { number: 1 });
+      await rpc2("roundAction", {
+        expectedRoot: s.root,
+        number: 1,
+        op: "teamPick",
+        option: "B",
+        hash: ch.round.team.hash,
+        owner: "V21Owner",
+      });
+      for (let i = 0; i < 20; i++) {
+        const b = await rpc2("read", { number: 1 });
+        if (b.round?.lanes?.[0]?.phase === "plan") break;
+        await rpc2("roundTick", { expectedRoot: s.root, number: 1 });
+      }
+      const pl = await rpc2("read", { number: 1 });
+      const lane0 = pl.round.lanes[0];
+      await rpc2("roundAction", {
+        expectedRoot: s.root,
+        number: 1,
+        lane: lane0.goals[0],
+        op: "build",
+        hash: lane0.planHash,
+        included: lane0.plan.map((t) => t.key),
+      });
+      for (let i = 0; i < 40; i++) {
+        const b = await rpc2("read", { number: 1 });
+        if (b.round?.lanes?.[0]?.phase === "built") break;
+        await rpc2("roundTick", { expectedRoot: s.root, number: 1 });
+      }
+      const built = await rpc2("read", { number: 1 });
+      assert.equal(built.round.lanes[0].phase, "built", "All 5 slices completed to built");
+      const laneJobs = built.round.lanes[0].jobs.filter((j) => j.kind === "build");
+      const byTask = Object.fromEntries(laneJobs.map((j) => [j.task, j]));
+
+      // T1 escalated to v21-arch-high (architect_agent)!
+      assert.equal(byTask["TASK-001"].hostRole, "v21-arch-high");
+      assert.equal(byTask["TASK-001"].routedFromRole, "architect_agent");
+      assert.equal(byTask["TASK-001"].routeReason, "ui_visual_foundation");
+      assert.match(startLog.find((x) => x.task === "TASK-001").prompt, /\[ANS V2\.1 UI 视觉基座升级路由\]/);
+
+      // T2 isolated test_agent on v21-test-high!
+      assert.equal(byTask["TASK-002"].hostRole, "v21-test-high");
+      assert.notEqual(byTask["TASK-002"].thread, byTask["TASK-001"].thread);
+
+      // T3 started eco developer thread on v21-dev-low!
+      assert.equal(byTask["TASK-003"].hostRole, "v21-dev-low");
+      assert.notEqual(byTask["TASK-003"].thread, byTask["TASK-001"].thread);
+      assert.equal(byTask["TASK-003"].reusedThread, undefined);
+
+      // T4 reused T3's warm thread via host.continue() AND waited past stale previousTurnId!
+      assert.equal(byTask["TASK-004"].thread, byTask["TASK-003"].thread);
+      assert.equal(byTask["TASK-004"].reusedThread, true);
+      assert.equal(byTask["TASK-004"].reusedFromTask, "TASK-003");
+      assert.equal(byTask["TASK-004"].summary, "TASK-004 warm-reused");
+      assert.match(continueLog.find((x) => x.task === "TASK-004").prompt, /\[ANS V2\.1 热会话接续\]/);
+
+      // T5 attempted continue(), hit THREAD_BUSY, and gracefully fell back to fresh host.start()!
+      assert.equal(continueLog.some((x) => x.task === "TASK-005"), true);
+      assert.notEqual(byTask["TASK-005"].thread, byTask["TASK-004"].thread);
+      assert.equal(byTask["TASK-005"].reusedThread, undefined);
+      assert.equal(byTask["TASK-005"].status, "done");
+    } finally {
+      stop2();
+    }
+  } finally {
+    s.cleanup();
+  }
 });
 
 // If the sibling real AI-Native-Scrum repository is present, verify read-only parsing against it too!

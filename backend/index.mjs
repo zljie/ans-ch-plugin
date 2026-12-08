@@ -84,7 +84,9 @@ export function activate(ctx, discover, host) {
   function startWorker(readOnly, onExit) {
     const child = new Worker(new URL("./worker.mjs", import.meta.url), {
       execArgv: [], workerData: { dataDir:ctx.dataDir, extensionDir:ctx.extensionDir, readOnly, clock,
-        customHost:!!host, customDiscover:!!discover },
+        customHost:!!host,
+        customHostMethods: host ? Object.keys(host).filter((k) => typeof host[k] === "function") : [],
+        customDiscover:!!discover },
     });
     const outstanding = new Map();
     let failure;
@@ -111,7 +113,7 @@ export function activate(ctx, discover, host) {
           if (m.method === "readSettings") value = await readSettings();
           else if (m.method === "stableRead" && readOnly) value = await writer.call("__readStable", m.args[0], m.args[1]);
           else if (m.method === "discover" && discover) value = await discover();
-          else if (host && ["start","send","messages","result","archive","groupList","groupRead","groupPost","groupRebind"].includes(m.method)) {
+          else if (host && ["start","continue","send","messages","result","archive","groupList","groupRead","groupPost","groupRebind"].includes(m.method)) {
             if (typeof host[m.method] !== "function") {
               if (m.method === "groupList") value = { cliSupported: false, rooms: [] };
               else throw Error("当前 Host 替身未实现 " + m.method + "。");

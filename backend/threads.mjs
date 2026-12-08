@@ -122,6 +122,42 @@ export const nativeThreads = {
     if (!reply.threadId) throw Error("Host 未返回会话编号，请重试同一派工。");
     return reply.threadId;
   },
+  async continue(root, threadId, job) {
+    if (!threadId) throw Error("缺少可复用的会话编号。");
+    let previousTurnId = job.previousTurnId || "";
+    if (!previousTurnId) {
+      try {
+        const before = await measuredResult(root, threadId);
+        previousTurnId = before?.turn?.turnId || "";
+      } catch { /* best-effort turn guard capture */ }
+    }
+    let prompt = job.prompt;
+    if (Buffer.byteLength(prompt, "utf8") > 180000) {
+      if (!/^[0-9a-f-]{36}$/.test(job.requestId)) throw Error("派工编号错误");
+      const rel = "wiki/iterations/inputs/" + job.requestId + ".md",
+        src = disk(root),
+        old = src.read(rel);
+      if (old === null) atomic(src.file(rel), prompt, true);
+      else if (old !== prompt) throw Error("岗位输入快照已变化，请核对。");
+      prompt =
+        "请先完整读取本任务的项目内工作单 " +
+        rel +
+        "（SHA-256 " +
+        hash(prompt) +
+        "），遵照工作单列出的角色、范围与交付协议执行。";
+    }
+    const reply = await cli(
+      ["thread", "send", threadId, "--message-file", "-"],
+      prompt,
+      root,
+    );
+    return {
+      threadId: reply?.threadId || threadId,
+      turnId: reply?.turnId || "",
+      delivery: reply?.delivery || "",
+      previousTurnId,
+    };
+  },
   result: measuredResult,
   async messages(root, id, from, to) {
     const snap = await snapshot(root, id, [

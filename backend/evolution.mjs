@@ -904,14 +904,28 @@ export function computeIterationMetrics(projectDir, roundObj) {
   let totalTokens = 0;
   let retryCount = 0;
   let recalledCount = 0;
+  let warmReusedJobs = 0;
   const byRoleTokens = {};
+  const threadMaxTokens = new Map();
+  const threadRole = new Map();
   for (const j of jobs) {
     const tok = Number(j?.usage?.totalTokens || 0);
-    totalTokens += tok;
     const role = j?.role || "director";
-    byRoleTokens[role] = (byRoleTokens[role] || 0) + tok;
+    if (j?.thread) {
+      threadMaxTokens.set(j.thread, Math.max(threadMaxTokens.get(j.thread) || 0, tok));
+      if (!threadRole.has(j.thread)) threadRole.set(j.thread, role);
+    } else if (tok > 0) {
+      totalTokens += tok;
+      byRoleTokens[role] = (byRoleTokens[role] || 0) + tok;
+    }
+    if (j?.reusedThread) warmReusedJobs += 1;
     if (Number(j?.retryCount || 0) > 0) retryCount += Number(j.retryCount);
     if (Array.isArray(j?.recalledLessons)) recalledCount += j.recalledLessons.length;
+  }
+  for (const [tid, tok] of threadMaxTokens.entries()) {
+    totalTokens += tok;
+    const role = threadRole.get(tid) || "director";
+    byRoleTokens[role] = (byRoleTokens[role] || 0) + tok;
   }
   const regressions = [
     ...(roundObj?.regression || []),
@@ -936,6 +950,7 @@ export function computeIterationMetrics(projectDir, roundObj) {
     totalTokens,
     byRoleTokens,
     jobCount: jobs.length,
+    warmReusedJobs,
     retryCount,
     humanQuestionsCount: questions.length,
     firstPassRegression,
