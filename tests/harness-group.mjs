@@ -970,6 +970,96 @@ test("Director triage: docs summary skips all 6 specialists with direct synthesi
   }
 });
 
+test("Split triage vs director bindings: triage uses local decision role while synthesis keeps cloud director, with automatic fallback when triage is unbound", async () => {
+  const s = makeSandbox();
+  try {
+    const view0 = await s.rpc("harnessInspect", { scope: "project" });
+    assert.ok(view0.triageRole, "harnessInspect exposes triageRole alongside orchestrator");
+    assert.equal(view0.triageRole.id, "triage");
+    assert.equal(view0.triageRole.defaultSlug, "ans-local-triage");
+
+    // Import dedicated local triage role using omp harness and auto-bind to project.
+    const importedTriage = await s.rpc("harnessImportRole", {
+      scope: "project",
+      roleId: "triage",
+      slug: "ans-local-triage",
+      name: "ANS 本地分诊模型",
+      harnessId: "omp",
+      model: "ollama/qwen3.5:9b",
+      bindToProject: true,
+    });
+    assert.equal(importedTriage.slug, "ans-local-triage");
+    assert.equal(importedTriage.bindings.triage.hostRole, "ans-local-triage");
+    const savedRole = listHostRoles().find((r) => r.slug === "ans-local-triage");
+    assert.equal(savedRole.harnessId, "omp");
+    assert.equal(savedRole.model, "ollama/qwen3.5:9b");
+    assert.match(savedRole.instructions, /严格只读/);
+
+    // Bind director to cloud ans-director while keeping triage on ans-local-triage.
+    await s.rpc("harnessSaveBindings", {
+      expectedRoot: s.root,
+      director: { hostRole: "ans-director" },
+      roleBindings: {
+        product_agent: { hostRole: "ans-product" },
+        architect_agent: { hostRole: "ans-architect" },
+      },
+    });
+
+    await s.rpc("roundAction", { expectedRoot: s.root, number: 1, op: "open" });
+    await s.rpc("roundAction", {
+      expectedRoot: s.root,
+      number: 1,
+      op: "teamRequest",
+      text: "调整对外开放 API 契约版本",
+      token: "split-triage-1",
+      dispatchMode: "triage",
+    });
+
+    // Before first tick, queued triage job already projects ans-local-triage in teamView.
+    const queuedBoard = await s.rpc("read", { number: 1 });
+    assert.equal(queuedBoard.round.team.triageJob.hostRole, "ans-local-triage");
+
+    for (let i = 0; i < 20; i++) {
+      const b = await s.rpc("read", { number: 1 });
+      if (b.round?.team?.phase === "choice") break;
+      await s.rpc("roundTick", { expectedRoot: s.root, number: 1 });
+    }
+    const splitBoard = await s.rpc("read", { number: 1 });
+    assert.equal(splitBoard.round.team.phase, "choice");
+    const triageJob = s.startedJobs.find((j) => j.kind === "triage");
+    const synthJob = s.startedJobs.find((j) => j.kind === "synthesis");
+    assert.equal(triageJob.hostRole, "ans-local-triage", "triage runs on local decision role");
+    assert.equal(synthJob.hostRole, "ans-director", "synthesis stays on cloud director role");
+    assert.equal(splitBoard.round.team.triageJob.hostRole, "ans-local-triage");
+    assert.equal(splitBoard.round.team.director.hostRole, "ans-director");
+
+    // Clear triage binding -> next triage request falls back seamlessly to director (ans-director).
+    await s.rpc("harnessSaveBindings", {
+      expectedRoot: s.root,
+      triage: { hostRole: "" },
+    });
+    const beforeFallback = s.startedJobs.length;
+    await s.rpc("roundAction", {
+      expectedRoot: s.root,
+      number: 1,
+      op: "teamRequest",
+      text: "总结最近我们 ans 的实践方案",
+      token: "fallback-triage-1",
+      replace: true,
+      dispatchMode: "triage",
+    });
+    for (let i = 0; i < 10; i++) {
+      const b = await s.rpc("read", { number: 1 });
+      if (b.round?.team?.phase === "choice") break;
+      await s.rpc("roundTick", { expectedRoot: s.root, number: 1 });
+    }
+    const fallbackTriage = s.startedJobs.slice(beforeFallback).find((j) => j.kind === "triage");
+    assert.equal(fallbackTriage.hostRole, "ans-director", "unbound triage falls back to director");
+  } finally {
+    s.cleanup();
+  }
+});
+
 // If the sibling real AI-Native-Scrum repository is present, verify read-only parsing against it too!
 const realAnsRepo = path.resolve(base, "../AI-Native-Scrum");
 if (fs.existsSync(path.join(realAnsRepo, "initdir.sh"))) {

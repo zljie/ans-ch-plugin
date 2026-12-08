@@ -16,6 +16,7 @@ import {
   previewImportRole,
   importHostRole,
 } from "./harness.mjs";
+import { buildSkillsOverview } from "./skills.mjs";
 export function startEngine(ctx, discover = listProjects, host = nativeThreads, readOnly = false) {
   let catalog = null,
     catalogTime = 0;
@@ -27,7 +28,7 @@ export function startEngine(ctx, discover = listProjects, host = nativeThreads, 
     }
     return catalog;
   }
-  const flow = roundService(host, ctx.extensionDir);
+  const flow = roundService(host, ctx.extensionDir, ctx.dataDir);
   const registry = path.join(ctx.dataDir, "active-iterations.json");
   const roots = new Set(
     !readOnly && fs.existsSync(registry)
@@ -51,7 +52,8 @@ export function startEngine(ctx, discover = listProjects, host = nativeThreads, 
       action === "harnessInspect" ||
       action === "harnessPreviewRole" ||
       action === "harnessImportRole" ||
-      action === "groupList"
+      action === "groupList" ||
+      action === "skillsOverview"
     ) {
       const dir =
         boundDir ?? String((await ctx.readSettings()).projectDir || "").trim();
@@ -68,6 +70,25 @@ export function startEngine(ctx, discover = listProjects, host = nativeThreads, 
         return typeof host.groupList === "function"
           ? host.groupList(cwd, params.threadId || "")
           : { cliSupported: false, rooms: [] };
+      }
+      if (action === "skillsOverview") {
+        let round = null;
+        if (src && !src.sample) {
+          try {
+            const pv = projectView(src);
+            round = roundView(src, pv, params.number).round;
+          } catch {
+            round = null;
+          }
+        }
+        return buildSkillsOverview({
+          src,
+          dataDir: ctx.dataDir,
+          round,
+          scope: params.scope || "auto",
+          includeGlobal: params.includeGlobal === true,
+          harnessIcons: params.harnessIcons || {},
+        });
       }
       if (action === "harnessInspect")
         return inspectHarness(src, ctx.dataDir, params.scope || "auto");
@@ -225,6 +246,7 @@ export function startEngine(ctx, discover = listProjects, host = nativeThreads, 
     "harnessPreviewRole",
     "harnessImportRole",
     "groupList",
+    "skillsOverview",
   ])
     ctx.handle(action, (params, dir, submittedAt, operationId) => new Promise((resolve,reject) => {
       enqueue(async () => {

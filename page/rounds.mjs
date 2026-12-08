@@ -32,12 +32,6 @@ const list = (xs) =>
   );
 const box = (title, ...parts) =>
   el("section", { class: "round-box" }, el("h3", {}, title), parts);
-const threadLink = (id) =>
-  el(
-    "a",
-    { href: "codex://threads/" + encodeURIComponent(id) },
-    "在 Codex 中打开",
-  );
 export function roundPanel(
   shell,
   model,
@@ -48,8 +42,25 @@ export function roundPanel(
   {
     section = "board",
     navigate = (_section, { goal = "" } = {}) => focus(goal),
+    api = null,
   } = {},
 ) {
+  const threadLink = (id) =>
+    el(
+      "a",
+      {
+        href: "codex://threads/" + encodeURIComponent(id),
+        onclick: (e) => {
+          if (api?.navigate && typeof api.navigate.openThread === "function") {
+            e.preventDefault();
+            void Promise.resolve(api.navigate.openThread(id)).catch(() => {
+              window.open("codex://threads/" + encodeURIComponent(id), "_blank");
+            });
+          }
+        },
+      },
+      "在 Codex 中打开",
+    );
   const master = model.round;
   const lane =
     ["runs", "review"].includes(section) &&
@@ -441,8 +452,17 @@ export function roundPanel(
               ...members.map((m) => {
                 const handle = "@" + (m.handle || m.displayName);
                 const on = selectedMentions.has(handle);
+                const prefix = m.isLeader ? "★ " : "";
+                const suffix =
+                  m.status === "muted"
+                    ? " [静音]"
+                    : m.runtimeState === "running"
+                      ? " ●"
+                      : m.runtimeState === "waiting"
+                        ? " ⚠"
+                        : "";
                 return btn(
-                  "@" + (m.displayName || m.handle),
+                  prefix + "@" + (m.displayName || m.handle) + suffix,
                   () => {
                     if (on) selectedMentions.delete(handle);
                     else selectedMentions.add(handle);
@@ -523,6 +543,15 @@ export function roundPanel(
                     threadLink(m.thread),
                 ),
                 el("p", {}, m.text),
+                Array.isArray(m.attachments) &&
+                  m.attachments.length > 0 &&
+                  el(
+                    "div",
+                    { class: "chips" },
+                    m.attachments.map((att) =>
+                      el("span", { class: "pill", title: att.path }, "📎 " + att.name),
+                    ),
+                  ),
               ),
             ),
         );

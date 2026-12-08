@@ -69,6 +69,23 @@ CodexHost Desktop 和 Web 共用的独立页面。每个本地 Codex Project 独
 
 任务侧栏支持在本轮前置和后继之间切换。已批准构建的任务在最后一个前置交付后可以获得一次及时派工机会。Review 按标准给出证据、缺项与签收，必要证据缺失时不能完成 Goal。按 Goal 统计已启动的不同会话、重试操作和方案分析次数；读取历史用量时按项目和 Thread 匹配 Codex 本机的累计计数，只显示可核验的数值与覆盖范围。可选的重复分析提醒接受 0 到 50，0 表示关闭。
 
+## 群体协同、2.5D 实时工坊、Skill 矩阵与本地 MCP（v1.11）
+
+- **CodexHost 群聊协议深度对齐**：自动识别群聊领队模式（`leaderMemberId`）、接力暂停（`relayPaused`）、成员静音态与 `ctx.activity.read()` 实时运行/审批等待脉冲；所有系统战报与简报严格去 `@` 防误唤醒风暴，定点跟进使用 `[@displayName](group-member://<memberId>)` 与 `targetMemberIds`；支持通过本机外部 API 乐观锁幂等同步 ANS 群规到共享群记忆（`<!-- ans-workbench:start/end -->`）。
+- **群聊右侧工作区栏（`web`）**：在 CodexHost 原生群聊右侧常驻「ANS 迭代」面板，按会话自动跟随当前群（同群切成员不打断编辑态），动态 Tab 角标展示待拍板/等审批数，原地查看协同态势、Skill 矩阵与 MCP 接入。
+- **2.5D 群体协同实时工坊**：在顶部「2.5D 协同」及「执行与交接」模块中以 2.5D 等距工位图展示导演、产品、架构、开发、DBA、测试、运维七大岗位的实时状态（运行中/等审批/阻塞/异常/已交付/分诊跳过）、动态交接管线、Worktree 标识、活跃 Skill 气泡与一键跳转原生 Thread。
+- **Skill 矩阵与使用观测**：在「驾驭资产 → Skills」及「执行与交接」中以矩阵形式展示 ANS 岗位与本机 Harness 的 Skill 装配状态、项目与本机副本的版本一致性，并严格分开统计**岗位装配、本轮派工下发与 V1.3 Hook 真实观测命中**（排除夹具，未开启观测不冒充零次）。
+- **只读优先本地 ANS MCP 服务**：默认监听 `127.0.0.1:39742`（支持 Streamable HTTP `/mcp`、Legacy SSE `/sse` 与自动生成零依赖 `mcp-stdio-bridge.mjs`，带回环 `Host`/`Origin` 与可选 Bearer Token 保护），暴露 `ans_rooms_list`、`ans_iteration_context`、`ans_task_list`、`ans_task_get`、`ans_board_brief`、`ans_skills_overview` 与严格受限的非权威进度备注工具 `ans_progress_report`（绝不代人批准 Goal、修改 AC、伪造 GREEN 或签收验收）。
+
+运行 `node tests/collab-upgrade.mjs /path/to/ANS-project` 可独立验证群聊桥接、共享记忆同步、本地 MCP 鉴权与治理边界、Skill 矩阵观测与 2.5D 实时工坊渲染。
+
+## 三策略引导决策台、决策演化与分档模型驾驭（v1.12–v1.13.3）
+
+- **三策略引导决策台与人工聚焦收纳**：点选待决策事项时自动生成**保守 / 均衡 / 积极**三方案并按问答步骤引导确认，全量保留决策立场、依据与问答留痕；活跃任务列表默认突出需要人拍板或排障的事项，纯 Agent 自主推进任务折叠收纳至独立视图，保持工作台专注。
+- **决策血缘（ADR）、角色经验沉淀与跨项目组织进化**：决策拍板自动写入 `wiki/decisions/ADR-*.md`（含 `stance`、`outcome_status`、`Guided Q&A Confirmation` 与 `Outcome Retrofill`），各岗位在复盘与运行中按 `role` / `signals` / `decision_refs` 沉淀经验至 `wiki/learning/LRN-*.md`；派工时按角色限量召回匹配经验（`role_scoped_recall_max_items <= 3`），并在任务终态 JSON 自动归因 `reusedLessons`；在「演化」页签支持跨项目脱敏扫描（默认需至少 2 个项目复现且 `upstream_auto_apply: false`，所有上游升级须人工审批）。
+- **经济型模型驾驭加固（Round 3）**：自动注入当前项目已确认 ADR 规则、单一入口与测试运行器契约锚点、构建授权口径与初始 `Status History` 规范行；支持对 `architect_agent` 与独立回归输出进行一次确定性自愈修复；兼容 ANS `.ai/tools/transition_task.py` 确定性状态流转与 `.ai/tools/evidence.py --phase verify` 后置/跨模块验证证据。
+- **独立轻量分诊岗位绑定（`triage` vs `director`）**：在「驾驭资产 → 角色绑定」中将轻量分诊（`triage`）与主管综合/汇总（`director`）拆分绑定；本地 Ollama 等经济小模型可专职承担分诊（自动识别并匹配如 `ans-local-triage` 角色），高风险三方案汇总仍由云端主管角色执行；清空 `triage` 绑定时自动零报错回退至 `director`。运行 `node tests/harness-group.mjs /path/to/ANS-project` 可验证分诊/主管拆绑与回退。
+
 ## 开发与整轮验证
 
 本仓库为独立 CodexHost 插件，不在源码目录内初始化业务项目。构建不需要 npm 运行依赖。使用 Node 22 或 24、python3、可读的 ANS 工具集和本机 Chrome 进行回归。

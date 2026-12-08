@@ -1,7 +1,18 @@
 import { el, btn, dialog, errorLine } from "../shared/ui.mjs";
+import { renderSkillMatrix } from "./skill-matrix.mjs";
+import { renderEvolutionPanel } from "./evolution-panel.mjs";
 
-const HARNESS_OPTIONS = ["codex", "claude", "gemini", "opencode", "kiro", "agy"];
-const THINKING_OPTIONS = ["", "low", "medium", "high", "xhigh"];
+const HARNESS_OPTIONS = [
+  "codex",
+  "omp",
+  "claude-code",
+  "opencode",
+  "antigravity",
+  "qwen-code",
+  "gemini",
+  "kiro-cli",
+];
+const THINKING_OPTIONS = ["", "off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 export async function openHarnessStudio(
   shell,
@@ -13,6 +24,11 @@ export async function openHarnessStudio(
   let tab = initialTab;
   let scope = "auto";
   let data = null;
+  let skillsData = null;
+  let includeGlobalSkills = false;
+  let mcpData = null;
+  let evolutionData = null;
+  let mcpSnippetTab = "codex";
   let groupInfo = { cliSupported: false, rooms: [], cliNotice: "" };
   let selectedSkillPath = "";
   let selectedPromptId = "";
@@ -24,15 +40,18 @@ export async function openHarnessStudio(
 
   async function load(nextScope = scope) {
     scope = nextScope;
-    feedback.replaceChildren(el("span", { class: "muted" }, "正在读取 ANS 驾驭资产与 CodexHost 角色…"));
+    feedback.replaceChildren(el("span", { class: "muted" }, "正在读取 ANS 驾驭资产、Skill 矩阵与 CodexHost 角色…"));
     try {
-      const [inspected, groups] = await Promise.all([
+      const [inspected, groups, skills, mcp, evo] = await Promise.all([
         invoke("harnessInspect", { scope }),
         invoke("groupList", {}).catch(() => ({
           cliSupported: false,
           rooms: [],
           cliNotice: "",
         })),
+        invoke("skillsOverview", { scope, includeGlobal: includeGlobalSkills }).catch(() => null),
+        invoke("mcpStatus", {}).catch(() => null),
+        invoke("evolutionOverview", expectedRoot ? { projectDir: expectedRoot } : {}).catch(() => null),
       ]);
       if (!d.open) return;
       if (inspected.projectRoot !== lastBoundProject) {
@@ -42,6 +61,9 @@ export async function openHarnessStudio(
       data = inspected;
       scope = inspected.scope;
       groupInfo = groups || { cliSupported: false, rooms: [] };
+      skillsData = skills;
+      mcpData = mcp;
+      evolutionData = evo;
       if (!data.skills.some((s) => s.path === selectedSkillPath))
         selectedSkillPath = data.skills[0]?.path || "";
       if (!data.prompts.some((p) => p.id === selectedPromptId))
@@ -59,6 +81,8 @@ export async function openHarnessStudio(
 
   function openImportDialog(role) {
     const isDirector = role.id === "director";
+    const isTriage = role.id === "triage";
+    const isControl = isDirector || isTriage;
     const { d: imp, content: body } = dialog(
       shell,
       "导入到 CodexHost Role · " + role.label,
@@ -104,13 +128,24 @@ export async function openHarnessStudio(
         el("option", { value: c, selected: c === role.defaultAccentColor }, c),
       ),
     );
+    const knownHarnesses = [
+      ...new Set([
+        ...HARNESS_OPTIONS,
+        ...(data.hostRoles || []).map((hr) => hr.harnessId).filter(Boolean),
+      ]),
+    ];
+    const defaultHarness = isTriage ? "omp" : "codex";
     const harnessSelect = el(
       "select",
       { "aria-label": "执行 Harness" },
-      HARNESS_OPTIONS.map((h) => el("option", { value: h }, h)),
+      knownHarnesses.map((h) =>
+        el("option", { value: h, selected: h === defaultHarness }, h),
+      ),
     );
     const modelInput = el("input", {
-      placeholder: "留空使用 Harness 默认模型（例如 gpt-5.4）",
+      placeholder: isTriage
+        ? "例如 ollama/qwen3.5:9b（本地决策模型）或留空使用默认"
+        : "留空使用 Harness 默认模型（例如 gpt-6.2-sol）",
       maxlength: 120,
     });
     const thinkingSelect = el(
@@ -129,7 +164,7 @@ export async function openHarnessStudio(
       disabled: !data.projectWriteable,
     });
 
-    const defaultSkills = new Set(isDirector ? [] : role.skillRefs || []);
+    const defaultSkills = new Set(isControl ? [] : role.skillRefs || []);
     const skillChecks = (data.skills || []).map((sk) => {
       const cb = el("input", {
         type: "checkbox",
@@ -486,6 +521,32 @@ export async function openHarnessStudio(
     );
     saveGroupBtn.disabled = !data.projectWriteable;
 
+    const syncMemBtn =
+      gc.defaultRoomId && mcpData?.bridge?.available
+        ? btn("一键同步 ANS 群规到共享记忆", async () => {
+            syncMemBtn.disabled = true;
+            try {
+              const res = await invoke("groupSyncMemory", {
+                roomId: gc.defaultRoomId,
+                projectDir: data.projectRoot || expectedRoot,
+              });
+              feedback.replaceChildren(
+                el(
+                  "span",
+                  { class: "ok-line" },
+                  res?.updated
+                    ? `已幂等同步 ANS 群规到共享记忆（v${res.memoryVersion}，${res.bytes}/${res.maxBytes} B）。`
+                    : "群共享记忆中的 ANS 群规已是最新。",
+                ),
+              );
+            } catch (e) {
+              feedback.replaceChildren(errorLine(e));
+            } finally {
+              syncMemBtn.disabled = false;
+            }
+          })
+        : null;
+
     const groupCard = el(
       "section",
       { class: "round-box" },
@@ -498,25 +559,94 @@ export async function openHarnessStudio(
           { class: "pill" },
           groupInfo.cliSupported ? "CLI 群聊已就绪" : "本地只读发现模式",
         ),
+        mcpData?.bridge?.available && el("span", { class: "pill ok-line" }, "外部 HTTP 桥已在线"),
         el("span", { class: "pill" }, "已发现 " + (groupInfo.rooms?.length || 0) + " 个群聊"),
         el("span", { class: "pill" }, "CodexHost Role：" + (data.hostRoles?.length || 0) + " 个"),
       ),
       groupInfo.cliNotice && el("p", { class: "muted" }, groupInfo.cliNotice),
       el("label", { class: "project-field" }, "团队默认唤醒策略", dispatchModeSelect),
       el("label", { class: "project-field" }, "新迭代默认绑定的群聊", roomSelect),
-      el("label", { class: "pick" }, autoNotice, "阶段里程碑自动发静默系统战报（group post --notice，0 Token）"),
+      el("label", { class: "pick" }, autoNotice, "阶段里程碑自动发静默系统战报（去 @ · group post --notice，0 Token）"),
       el("label", { class: "pick" }, autoRebind, "岗位派工后自动无损换绑群席位（group member rebind）"),
       !data.projectWriteable &&
         el("p", { class: "muted" }, "连接可写 ANS 项目后可保存项目级默认绑定。"),
-      el("div", { class: "round-actions" }, saveGroupBtn),
+      el("div", { class: "round-actions" }, saveGroupBtn, syncMemBtn),
     );
 
-    return el("div", { class: "harness-stack" }, sourceCard, groupCard);
+    const mcp = mcpData?.mcp || { running: false, port: 39742, url: null, error: null };
+    const mcpPort = mcp.port || mcpData?.settings?.mcpPort || 39742;
+    const mcpUrl = mcp.url || `http://127.0.0.1:${mcpPort}/mcp`;
+    const snippets = {
+      codex: `[mcp_servers.ans-sprint]\nurl = "${mcpUrl}"`,
+      claude: `claude mcp add --transport http ans-sprint "${mcpUrl}"`,
+      json: JSON.stringify({ mcpServers: { "ans-sprint": { url: mcpUrl } } }, null, 2),
+      stdio: JSON.stringify(
+        {
+          mcpServers: {
+            "ans-sprint": {
+              command: "node",
+              args: [mcpData?.stdioBridgePath || "~/.codexhost/host-extension-data/ans-sprint/mcp-stdio-bridge.mjs"],
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    };
+    const portInput = el("input", { type: "number", min: 1024, max: 65535, value: String(mcpPort), style: "width:96px" });
+    const mcpCard = el(
+      "section",
+      { class: "round-box" },
+      el("h3", {}, "本地只读优先 ANS MCP 服务（Streamable HTTP + SSE + Stdio）"),
+      el(
+        "p",
+        { class: "chips" },
+        el("span", { class: mcp.running ? "pill ok-line" : "pill" }, mcp.running ? `在线 · 127.0.0.1:${mcp.port}` : mcp.error ? `异常 · ${mcp.error}` : "未启动"),
+        el("span", { class: "pill" }, `${(mcpData?.tools || []).length || 7} 个只读优先工具`),
+      ),
+      el(
+        "div",
+        { class: "round-actions" },
+        el("label", { class: "chips" }, "端口", portInput),
+        btn("应用并重启 MCP", async () => {
+          const nextPort = Number.parseInt(portInput.value, 10);
+          if (!Number.isInteger(nextPort) || nextPort < 1024 || nextPort > 65535) return;
+          try {
+            const res = await invoke("mcpApplySettings", { mcpEnabled: true, mcpPort: nextPort });
+            mcpData = { ...(mcpData || {}), ...res };
+            feedback.replaceChildren(el("span", { class: "ok-line" }, `MCP 已在端口 ${nextPort} 重启。`));
+            render();
+          } catch (e) {
+            feedback.replaceChildren(errorLine(e));
+          }
+        }),
+        btn("复制接入配置", async () => {
+          await navigator.clipboard?.writeText(snippets[mcpSnippetTab]).catch(() => {});
+          feedback.replaceChildren(el("span", { class: "ok-line" }, "已复制 MCP 配置。"));
+        }),
+      ),
+      el(
+        "div",
+        { class: "chips" },
+        [
+          ["codex", "Codex TOML"],
+          ["claude", "Claude CLI"],
+          ["json", "MCP JSON"],
+          ["stdio", "Stdio 桥接"],
+        ].map(([id, label]) =>
+          btn(label, () => { mcpSnippetTab = id; render(); }, mcpSnippetTab === id ? "selected" : ""),
+        ),
+      ),
+      el("pre", { class: "harness-doc" }, snippets[mcpSnippetTab]),
+    );
+
+    return el("div", { class: "harness-stack" }, sourceCard, groupCard, mcpCard);
   }
 
   function renderRolesTab() {
     const allRoles = [
       ...(data.orchestrator ? [data.orchestrator] : []),
+      ...(data.triageRole ? [data.triageRole] : []),
       ...(data.roles || []),
     ];
     if (!allRoles.length) {
@@ -530,6 +660,8 @@ export async function openHarnessStudio(
     const editors = [];
     const cards = allRoles.map((role) => {
       const isDirector = role.id === "director";
+      const isTriage = role.id === "triage";
+      const isControl = isDirector || isTriage;
       const draft = pendingBindings.get(role.id);
       const currentHostRole =
         draft !== undefined ? draft.hostRole : role.binding?.hostRole || "";
@@ -542,7 +674,11 @@ export async function openHarnessStudio(
       const roleSelect = el(
         "select",
         { "aria-label": role.label + " 绑定的 CodexHost Role", disabled: !data.projectWriteable },
-        el("option", { value: "" }, "默认（--harness codex）"),
+        el(
+          "option",
+          { value: "" },
+          isTriage ? "跟随迭代导演（未单独绑定时自动回退）" : "默认（--harness codex）",
+        ),
         hostRoles.map((hr) =>
           el(
             "option",
@@ -569,7 +705,7 @@ export async function openHarnessStudio(
       const wtCheck = el("input", {
         type: "checkbox",
         checked: currentWorktree,
-        disabled: !data.projectWriteable || isDirector,
+        disabled: !data.projectWriteable || isControl,
       });
       const recordDraft = () => {
         pendingBindings.set(role.id, {
@@ -581,7 +717,7 @@ export async function openHarnessStudio(
       roleSelect.onchange = recordDraft;
       seatInput.oninput = recordDraft;
       wtCheck.onchange = recordDraft;
-      editors.push({ role, isDirector, roleSelect, seatInput, wtCheck });
+      editors.push({ role, isDirector, isTriage, isControl, roleSelect, seatInput, wtCheck });
       const saveBtn = btn("保存绑定", async () => {
         saveBtn.disabled = true;
         feedback.replaceChildren();
@@ -590,14 +726,16 @@ export async function openHarnessStudio(
             expectedRoot: data.projectRoot || expectedRoot,
             ...(isDirector
               ? { director: { hostRole: roleSelect.value } }
-              : {
-                  roleBindings: {
-                    [role.id]: {
-                      hostRole: roleSelect.value,
-                      worktree: wtCheck.checked,
+              : isTriage
+                ? { triage: { hostRole: roleSelect.value } }
+                : {
+                    roleBindings: {
+                      [role.id]: {
+                        hostRole: roleSelect.value,
+                        worktree: wtCheck.checked,
+                      },
                     },
-                  },
-                }),
+                  }),
             groupChat: {
               seatMap: { [role.id]: seatInput.value.trim() },
             },
@@ -629,10 +767,13 @@ export async function openHarnessStudio(
           el("strong", {}, role.label),
           el("code", {}, role.id),
           role.stage && el("span", { class: "pill" }, role.stage),
-          !isDirector &&
+          !isControl &&
             el("span", { class: "pill" }, role.enabled ? "已启用" : "未启用"),
           role.binding?.hostRole &&
             el("span", { class: "pill" }, "Role: " + role.binding.hostRole),
+          isTriage &&
+            !role.binding?.hostRole &&
+            el("span", { class: "pill" }, "回退迭代导演"),
           matchedHost &&
             matchedHost.avatarCompatible === false &&
             el("span", { class: "pill error" }, "头像不兼容 0.33.0 · 需重新导入覆盖"),
@@ -656,7 +797,7 @@ export async function openHarnessStudio(
             { class: "harness-bind-row" },
             el("label", {}, "CodexHost Role", roleSelect),
             el("label", {}, "群聊席位 (@handle)", seatInput),
-            !isDirector && el("label", { class: "pick" }, wtCheck, "构建使用 Worktree"),
+            !isControl && el("label", { class: "pick" }, wtCheck, "构建使用 Worktree"),
             saveBtn,
           ),
         el(
@@ -685,10 +826,13 @@ export async function openHarnessStudio(
           const roleBindings = {};
           const seatMap = {};
           let director;
+          let triage;
           for (const ed of editors) {
             seatMap[ed.role.id] = ed.seatInput.value.trim();
             if (ed.isDirector) {
               director = { hostRole: ed.roleSelect.value };
+            } else if (ed.isTriage) {
+              triage = { hostRole: ed.roleSelect.value };
             } else {
               roleBindings[ed.role.id] = {
                 hostRole: ed.roleSelect.value,
@@ -700,6 +844,7 @@ export async function openHarnessStudio(
             expectedRoot: data.projectRoot || expectedRoot,
             roleBindings,
             ...(director !== undefined ? { director } : {}),
+            ...(triage !== undefined ? { triage } : {}),
             groupChat: { seatMap },
           });
           pendingBindings.clear();
@@ -749,6 +894,21 @@ export async function openHarnessStudio(
   }
 
   function renderSkillsTab() {
+    if (skillsData) {
+      return renderSkillMatrix({
+        shell,
+        data: skillsData,
+        initialIncludeGlobal: includeGlobalSkills,
+        onReload: async ({ includeGlobal }) => {
+          includeGlobalSkills = !!includeGlobal;
+          skillsData = await invoke("skillsOverview", {
+            scope,
+            includeGlobal: includeGlobalSkills,
+          }).catch(() => skillsData);
+          render();
+        },
+      });
+    }
     if (!data.skills?.length) {
       return el("section", { class: "round-box" }, el("p", { class: "muted" }, "当前范围没有找到 .ai/skills/*/SKILL.md。"));
     }
@@ -969,8 +1129,16 @@ export async function openHarnessStudio(
       btn("刷新", () => load(scope), "textbtn"),
     );
     const tabs = [
-      ["roles", "角色与绑定 (" + ((data.roles?.length || 0) + (data.orchestrator ? 1 : 0)) + ")"],
+      [
+        "roles",
+        "角色与绑定 (" +
+          ((data.roles?.length || 0) +
+            (data.orchestrator ? 1 : 0) +
+            (data.triageRole ? 1 : 0)) +
+          ")",
+      ],
       ["skills", "Skills (" + (data.skills?.length || 0) + ")"],
+      ["evolution", "组织进化 (" + (evolutionData?.lessons?.length || 0) + ")"],
       ["prompts", "系统提示词 (" + (data.prompts?.length || 0) + ")"],
       ["sdd", "SDD 规范"],
       ["source", "仓库源与群聊"],
@@ -996,9 +1164,17 @@ export async function openHarnessStudio(
           ? renderRolesTab()
           : tab === "skills"
             ? renderSkillsTab()
-            : tab === "prompts"
-              ? renderPromptsTab()
-              : renderSddTab();
+            : tab === "evolution"
+              ? renderEvolutionPanel({
+                  shell,
+                  invoke,
+                  projectDir: data.projectRoot || expectedRoot,
+                  data: evolutionData,
+                  onReload: () => load(scope),
+                })
+              : tab === "prompts"
+                ? renderPromptsTab()
+                : renderSddTab();
     stage.replaceChildren(scopeBar, nav, body);
   }
 

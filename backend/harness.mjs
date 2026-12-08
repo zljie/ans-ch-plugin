@@ -11,6 +11,11 @@ import {
   intakeGuidance,
   decisionGuidance,
 } from "./prompts.mjs";
+import {
+  listGroupRoomsSync,
+  sanitizeStoredMessage,
+  resolveHostDataDir,
+} from "./group-bridge.mjs";
 
 export const BINDINGS_REF = ".ai/runtime-bindings.json";
 export const SOURCE_FILE = "ans-source.json";
@@ -46,6 +51,14 @@ export const DEFAULT_ROLE_PRESETS = {
     accentColor: "amber",
     seat: "director",
     summary: "收敛需求澄清、统筹团队多方案评估并把关 Goal 合同边界。",
+  },
+  triage: {
+    label: "主管分诊（决策路由）",
+    slug: "ans-local-triage",
+    avatar: "builtin:scholar-otter",
+    accentColor: "mist",
+    seat: "triage",
+    summary: "轻量识别需求信号、按需唤醒专业岗位并产出严格 JSON 分诊决策（未单独绑定时自动回退到迭代导演）。",
   },
   product_agent: {
     label: "产品",
@@ -254,6 +267,7 @@ export function defaultBindings() {
     teamDispatchMode: "",
     roleBindings: {},
     director: { hostRole: "" },
+    triage: { hostRole: "" },
     groupChat: {
       defaultRoomId: "",
       autoNotice: true,
@@ -314,6 +328,12 @@ export function readBindings(src) {
   } catch {
     director = { hostRole: "" };
   }
+  let triage = { hostRole: "" };
+  try {
+    triage = normalizeBindingEntry(parsed.triage) || { hostRole: "" };
+  } catch {
+    triage = { hostRole: "" };
+  }
   const gc =
     parsed.groupChat && typeof parsed.groupChat === "object"
       ? parsed.groupChat
@@ -333,6 +353,7 @@ export function readBindings(src) {
       : "",
     roleBindings,
     director,
+    triage,
     groupChat: {
       defaultRoomId:
         typeof gc.defaultRoomId === "string" && UUID_RE.test(gc.defaultRoomId)
@@ -354,6 +375,7 @@ export function saveBindings(src, input, journal) {
     teamDispatchMode: current.teamDispatchMode || "",
     roleBindings: { ...current.roleBindings },
     director: { ...current.director },
+    triage: { ...current.triage },
     groupChat: {
       ...current.groupChat,
       seatMap: { ...current.groupChat.seatMap },
@@ -376,6 +398,9 @@ export function saveBindings(src, input, journal) {
   }
   if (input.director !== undefined) {
     next.director = normalizeBindingEntry(input.director) || { hostRole: "" };
+  }
+  if (input.triage !== undefined) {
+    next.triage = normalizeBindingEntry(input.triage) || { hostRole: "" };
   }
   if (input.groupChat && typeof input.groupChat === "object") {
     const gc = input.groupChat;
@@ -403,8 +428,16 @@ export function saveBindings(src, input, journal) {
   return next;
 }
 
+function hasBindingConfig(entry) {
+  return !!(entry && (entry.hostRole || entry.harness || entry.model || entry.thinking));
+}
+
 export function resolveRoleBinding(src, roleId) {
   const b = readBindings(src);
+  if (roleId === "triage") {
+    if (hasBindingConfig(b.triage)) return b.triage;
+    return b.director || { hostRole: "" };
+  }
   if (roleId === "director") {
     return b.director || { hostRole: "" };
   }
@@ -436,6 +469,7 @@ export function resolveSeatHandle(src, round, roleId) {
     );
     if (match) return match.memberId || "@" + match.handle;
   }
+  if (roleId === "triage") return resolveSeatHandle(src, round, "director");
   return "";
 }
 
@@ -582,10 +616,15 @@ function isValidAvatar(avatar) {
 export function listHostRoles() {
   const dir = rolesDir();
   if (!fs.existsSync(dir)) return [];
-  const entries = fs
-    .readdirSync(dir, { withFileTypes: true })
-    .filter((d) => d.isFile() && d.name.endsWith(".md") && !d.name.startsWith("."))
-    .sort((a, b) => a.name.localeCompare(b.name));
+  let entries;
+  try {
+    entries = fs
+      .readdirSync(dir, { withFileTypes: true })
+      .filter((d) => d.isFile() && d.name.endsWith(".md") && !d.name.startsWith("."))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  } catch {
+    return [];
+  }
   const out = [];
   for (const ent of entries) {
     const slug = ent.name.slice(0, -3);
@@ -622,56 +661,50 @@ export function listHostRoles() {
 }
 
 export function readStoredGroupRooms() {
-  const dir = groupsStoreDir();
-  if (!fs.existsSync(dir)) return [];
-  const rooms = [];
-  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (!ent.isFile() || !ent.name.endsWith(".json")) continue;
-    const id = ent.name.slice(0, -5);
-    if (!UUID_RE.test(id)) continue;
-    try {
-      const doc = JSON.parse(fs.readFileSync(path.join(dir, ent.name), "utf8"));
-      rooms.push({
-        roomId: doc.roomId || id,
-        title: doc.title || "未命名群聊",
-        defaultCwd: doc.defaultCwd || "",
-        lastSeq: Number(doc.lastSeq || 0),
-        updatedAt: doc.updatedAt || "",
-        unmentionedPolicy: doc.unmentionedPolicy || "none",
-        members: Array.isArray(doc.members)
-          ? doc.members
-              .filter((m) => m.status !== "removed")
-              .map((m) => ({
-                memberId: m.memberId || "",
-                handle: m.handle || "",
-                displayName: m.displayName || m.handle || "",
-                threadId: m.threadId || "",
-                harnessId: m.harnessId || "",
-                status: m.status || "active",
-                roleSnapshot: m.roleSnapshot || null,
-              }))
-          : [],
-      });
-    } catch {
-      /* Ignore unreadable group metadata files. */
-    }
-  }
-  return rooms.sort((a, b) =>
-    String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")),
-  );
+  return listGroupRoomsSync(codexhostDataDir()).map((room) => ({
+    roomId: room.roomId,
+    title: room.title,
+    defaultCwd: room.defaultCwd,
+    lastSeq: room.lastSeq,
+    updatedAt: room.updatedAt,
+    mode: room.mode,
+    leaderMemberId: room.leaderMemberId,
+    leaderDisplayName: room.leaderDisplayName,
+    leaderMuted: room.leaderMuted,
+    relayPaused: room.relayPaused,
+    unmentionedPolicy: room.unmentionedPolicy,
+    unmentionedMemberId: room.unmentionedMemberId,
+    allowAgentMentions: room.allowAgentMentions,
+    maxAgentHops: room.maxAgentHops,
+    rosterVersion: room.rosterVersion,
+    memoryVersion: room.memoryVersion,
+    memoryMaxBytes: room.memoryMaxBytes,
+    members: room.members,
+  }));
 }
 
 export function readStoredGroupMessages(roomId, fromSeq = 1, limit = 100) {
   if (!UUID_RE.test(roomId)) throw Error("群聊编号无效：" + roomId);
-  const file = path.join(groupsStoreDir(), roomId + ".messages.jsonl");
-  if (!fs.existsSync(file)) return { roomId, messages: [], hasMore: false };
+  const dirs = [groupsStoreDir(), path.join(resolveHostDataDir(), "groups")];
+  const file = dirs.map((d) => path.join(d, roomId + ".messages.jsonl")).find((f) => fs.existsSync(f));
+  if (!file) return { roomId, messages: [], hasMore: false };
   const lines = fs.readFileSync(file, "utf8").split(/\r?\n/);
   const messages = [];
   for (const line of lines) {
     if (!line.trim()) continue;
     try {
-      const msg = JSON.parse(line);
-      if (Number(msg.seq || 0) >= fromSeq) messages.push(msg);
+      const raw = JSON.parse(line);
+      if (Number(raw.seq || 0) < fromSeq) continue;
+      const clean = sanitizeStoredMessage(raw, 4000);
+      if (clean) {
+        messages.push({
+          ...raw,
+          senderDisplayName: raw.senderDisplayName || clean.senderName,
+          cleanContent: clean.content,
+          excerpt: clean.excerpt,
+          attachments: clean.attachments,
+        });
+      }
     } catch {
       /* Tolerate corrupt trailing line per CodexHost group-chat spec. */
     }
@@ -698,11 +731,12 @@ function buildAssets(reader, bindings) {
   const agentRolesRaw = reader.read("schema/agent-roles.yaml");
   const agentRolesDoc = parseYamlSafe(agentRolesRaw) || {};
   const yamlRoles = agentRolesDoc.roles || {};
+  const controlRoles = new Set(["director", "triage"]);
   const roleIds = [
     ...new Set([
       ...Object.keys(registry),
       ...Object.keys(yamlRoles),
-      ...(Object.keys(registry).length ? [] : Object.keys(DEFAULT_ROLE_PRESETS).filter((k) => k !== "director")),
+      ...(Object.keys(registry).length ? [] : Object.keys(DEFAULT_ROLE_PRESETS).filter((k) => !controlRoles.has(k))),
     ]),
   ];
 
@@ -755,7 +789,7 @@ function buildAssets(reader, bindings) {
     };
   });
 
-  // Include orchestrator / director entry for optional Role import and binding.
+  // Include orchestrator / director and triage decision router entries for optional Role import and binding.
   const orch = agentRolesDoc.orchestrator || null;
   const directorPreset = DEFAULT_ROLE_PRESETS.director;
   const orchestrator = {
@@ -772,7 +806,24 @@ function buildAssets(reader, bindings) {
     defaultSlug: directorPreset.slug,
     defaultAvatar: directorPreset.avatar,
     defaultAccentColor: directorPreset.accentColor,
-    binding: bindings?.director?.hostRole ? bindings.director : null,
+    defaultSeat: directorPreset.seat,
+    binding: hasBindingConfig(bindings?.director) ? bindings.director : null,
+  };
+  const triagePreset = DEFAULT_ROLE_PRESETS.triage;
+  const triageRole = {
+    id: "triage",
+    label: triagePreset.label,
+    contractId: "triage_decision_router",
+    description: triagePreset.summary,
+    responsibilities: ["signal_classification", "on_demand_role_activation", "strict_json_triage"],
+    cannot: Array.isArray(orch?.cannot)
+      ? orch.cannot
+      : ["approve_goal", "approve_architecture_decision", "authorize_deployment", "accept_goal_for_human"],
+    defaultSlug: triagePreset.slug,
+    defaultAvatar: triagePreset.avatar,
+    defaultAccentColor: triagePreset.accentColor,
+    defaultSeat: triagePreset.seat,
+    binding: hasBindingConfig(bindings?.triage) ? bindings.triage : null,
   };
 
   const skills = reader.listSkills().map((skillPath) => {
@@ -869,7 +920,7 @@ function buildAssets(reader, bindings) {
     hasDevFlowDoc: !!devFlowDoc,
   };
 
-  return { roles, orchestrator, skills, prompts, sdd };
+  return { roles, orchestrator, triageRole, skills, prompts, sdd };
 }
 
 export function inspectHarness(src, dataDir, requestedScope = "auto") {
@@ -887,6 +938,7 @@ export function inspectHarness(src, dataDir, requestedScope = "auto") {
   let assets = {
     roles: [],
     orchestrator: null,
+    triageRole: null,
     skills: [],
     prompts: [],
     sdd: { devFlow: null, policy: null, docSummary: "", hasDevFlowDoc: false },
@@ -917,14 +969,18 @@ function assembleRoleMarkdown(assets, params) {
   const contentMode =
     params.contentMode === "inline" ? "inline" : "reference";
   const isDirector = roleId === "director";
+  const isTriage = roleId === "triage";
+  const isControl = isDirector || isTriage;
   const role = isDirector
     ? assets.orchestrator
-    : assets.roles.find((r) => r.id === roleId);
+    : isTriage
+      ? assets.triageRole
+      : assets.roles.find((r) => r.id === roleId);
   if (!role) throw Error("找不到要导入的 ANS 岗位：" + roleId);
 
   const selectedSkillPaths = Array.isArray(params.skillPaths)
     ? params.skillPaths
-    : !isDirector
+    : !isControl
       ? role.skillRefs || []
       : [];
   const selectedSkills = assets.skills.filter((s) =>
@@ -943,17 +999,34 @@ function assembleRoleMarkdown(assets, params) {
       (role.contractRef || "schema/agent-roles.yaml") +
       "` 与当前工作单。",
   );
-  if (!isDirector && role.reads?.length)
+  if (!isControl && role.reads?.length)
     lines.push("- 允许读取范围：" + role.reads.map((x) => "`" + x + "`").join("、"));
-  if (!isDirector && role.writes?.length)
+  if (!isControl && role.writes?.length)
     lines.push("- 建议写入范围：" + role.writes.map((x) => "`" + x + "`").join("、"));
-  if (!isDirector && role.gates?.length)
+  if (!isControl && role.gates?.length)
     lines.push("- 对应门禁：" + role.gates.map((x) => "`" + x + "`").join("、"));
   if (role.cannot?.length)
     lines.push("- 禁止越权行为：" + role.cannot.map((x) => "`" + x + "`").join("、"));
-  if (isDirector && role.responsibilities?.length)
+  if (isControl && role.responsibilities?.length)
     lines.push("- 核心职责：" + role.responsibilities.map((x) => "`" + x + "`").join("、"));
+  if (isTriage) {
+    lines.push("- 分诊阶段严格只读，禁止修改任何项目文件、执行写入命令或代替用户批准。");
+    lines.push("- 最终答复必须仅输出符合工作单 Schema 的单个合法 JSON 对象（禁止夹杂多余解释文本）。");
+    if (assets.sdd?.policy?.signals?.length) {
+      lines.push(
+        "- 项目已登记业务信号：" +
+          assets.sdd.policy.signals.map((s) => "`" + s + "`").join("、") +
+          "；高风险信号（数据库结构、生产、破坏性、敏感权限、接口契约、跨模块、运行时变更）不得漏报。",
+      );
+    }
+  }
   lines.push("- 未经人工明确批准，绝不代人批准 Goal、弱化验收标准或直接部署生产。");
+  lines.push("");
+  lines.push("## 决策谱系与角色经验复用");
+  lines.push("- 开工前先检查 `wiki/decisions/INDEX.md`（已锁定业务边界）及派工提示中注入的 `[ANS 角色历史经验]`；若已接入本地 ANS MCP，可调用 `ans_recall_lessons` 按需查本岗位避坑要点。");
+  lines.push("- 仅在满足 `applies_when` 且不违背当前源码与已批准契约时复用历史经验；严禁盲从过时规则。");
+  lines.push("- 实际应用了某条 `LRN-XXX` 后，通过 MCP `ans_progress_report` 的 `reusedLessons` 如实上报 `helped` / `hurt` / `no_observed_effect` 归因。");
+  lines.push("- 优先按已有决策与稳定契约独立推进，确有缺失的业务口径再提交人工决策问题。");
 
   if (selectedSkills.length) {
     lines.push("");
@@ -982,7 +1055,7 @@ function assembleRoleMarkdown(assets, params) {
       lines.push("- 主追踪链：" + df.mainLine.join(" → "));
     const myStages = df.stages.filter(
       (st) =>
-        isDirector ||
+        isControl ||
         (role.stage && st.id === role.stage) ||
         (role.gates && role.gates.includes(st.gateId)),
     );
@@ -993,7 +1066,7 @@ function assembleRoleMarkdown(assets, params) {
     }
   }
 
-  if (contentMode === "inline" && !isDirector && role.profileContent) {
+  if (contentMode === "inline" && !isControl && role.profileContent) {
     lines.push("");
     lines.push("## ANS 原始角色配置参考");
     lines.push("```toml");
@@ -1144,6 +1217,12 @@ export function importHostRole(src, dataDir, params = {}, journal) {
       bindings = saveBindings(
         src,
         { director: { hostRole: preview.slug } },
+        journal,
+      );
+    } else if (roleId === "triage") {
+      bindings = saveBindings(
+        src,
+        { triage: { hostRole: preview.slug } },
         journal,
       );
     } else {

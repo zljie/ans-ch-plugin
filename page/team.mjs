@@ -239,7 +239,7 @@ export function teamPanel(shell, model, request, update, focus) {
   const cards = el("div", { class: "team-options" });
   for (const [index, o] of options.entries()) {
     const roleLabel = (id) =>
-      id === "director"
+      id === "director" || id === "triage"
         ? "主管直出"
         : t.members.find((m) => m.role === id)?.name ||
           t.availableRoles?.find((m) => m.role === id)?.name ||

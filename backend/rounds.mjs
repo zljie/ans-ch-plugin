@@ -1,5 +1,15 @@
 import {deskMode,deskState,deskNeedsPoll,deskView,receiptView,resolveCommand,legacyItem,legacyOption,relayFor,classify,needsAck,bindNativeQuestions} from "./decisions.mjs";
-import { readBindings, resolveRoleBinding, resolveSeatHandle } from "./harness.mjs";
+import { readBindings, resolveRoleBinding, resolveSeatHandle, codexhostDataDir } from "./harness.mjs";
+import {
+  sanitizeNoticeText,
+  stripGroupMentionLinks,
+  stripLeadingAt,
+  formatMemberLabel,
+  formatMemberMentionLink,
+  getRoomLeader,
+  resolveMemberRef,
+  listGroupRoomsSync,
+} from "./group-bridge.mjs";
 import { analysisCount, usageRows } from "./usage.mjs";
 import { readMeters } from "./meters.mjs";
 import { directDependencies, reviewCoverage } from "./coverage.mjs";
@@ -27,7 +37,16 @@ import {
 } from "./agile.mjs";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import path from "node:path";
 import { commit } from "./transaction.mjs";
+import {
+  materializeDecisionRecord,
+  retrofillDecisionOutcomes,
+  recallRoleLessons,
+  formatConfirmedDecisionsBlock,
+  formatContractAnchorBlock,
+  recordLessonReuse,
+} from "./evolution.mjs";
 import { projectView, hash, section, safeRef } from "./project.mjs";
 import {
   text,
@@ -210,11 +229,12 @@ const hasMain = (r) => !!(r?.main?.thread || isGroupMain(r));
 const mainRef = (r) =>
   isGroupMain(r) ? r.main.roomId : r?.main?.thread || "";
 const jobRoleId = (j) => {
+  if (j?.kind === "triage") return "triage";
   if (j?.role) return j.role;
   if (j?.kind === "pm") return "product_agent";
   if (j?.kind === "architect") return "architect_agent";
   if (j?.kind === "test") return "test_agent";
-  if (j?.kind === "director" || j?.kind === "synthesis" || j?.kind === "triage") return "director";
+  if (j?.kind === "director" || j?.kind === "synthesis") return "director";
   return "";
 };
 async function postGroupNotice(src, r, host, text) {
@@ -226,8 +246,9 @@ async function postGroupNotice(src, r, host, text) {
   )
     return false;
   try {
+    const clean = sanitizeNoticeText("[ANS 迭代 " + master.number + "] " + text).slice(0, 1950);
     await host.groupPost(src.root, master.main.roomId, {
-      message: ("[ANS 迭代 " + master.number + "] " + text).slice(0, 1950),
+      message: clean,
       notice: true,
     });
     delete master.main.lastNoticeError;
@@ -273,7 +294,27 @@ async function rebindGroupSeat(src, r, j, host) {
     };
   }
 }
-async function launch(src, r, j, journal, host) {
+function resolveLocalAnsSourceDir(dataDir) {
+  if (!dataDir) return "";
+  try {
+    const raw = fs.readFileSync(path.join(dataDir, "ans-source.json"), "utf8");
+    const cfg = JSON.parse(raw);
+    if (cfg?.mode === "local" && typeof cfg.localPath === "string" && cfg.localPath.trim() && fs.existsSync(cfg.localPath.trim())) {
+      return cfg.localPath.trim();
+    }
+  } catch { /* ignore */ }
+  return "";
+}
+function injectPromptContext(prompt, block) {
+  if (!block || typeof prompt !== "string") return prompt;
+  const idx = prompt.lastIndexOf("\n");
+  const tail = idx > 0 ? prompt.slice(idx + 1).trimStart() : "";
+  if (idx > 0 && (tail.startsWith("{") || tail.startsWith("["))) {
+    return `${prompt.slice(0, idx)}\n${block}${prompt.slice(idx)}`;
+  }
+  return `${prompt}\n${block}`;
+}
+async function launch(src, r, j, journal, host, ansSourceDir = "") {
   if (j.thread) return;
   const roleId = jobRoleId(j);
   if (roleId && !j.role) j.role = roleId;
@@ -294,6 +335,82 @@ async function launch(src, r, j, journal, host) {
         j.requestId.slice(0, 6);
     }
     j.runtimeBound = true;
+  }
+  if (
+    ["pm", "architect", "build", "test"].includes(j.kind) &&
+    !j.decisionContextInjected &&
+    typeof j.prompt === "string"
+  ) {
+    try {
+      const decBlock = formatConfirmedDecisionsBlock(src.root, 900);
+      if (decBlock) {
+        j.prompt = injectPromptContext(j.prompt, decBlock);
+        j.decisionContextInjected = true;
+      }
+    } catch { /* Non-fatal decision context injection. */ }
+  }
+  if (
+    ["build", "test"].includes(j.kind) &&
+    !j.contractAnchorInjected &&
+    typeof j.prompt === "string"
+  ) {
+    try {
+      const anchorBlock = formatContractAnchorBlock(src.root, 650);
+      if (anchorBlock) {
+        j.prompt = injectPromptContext(j.prompt, anchorBlock);
+        j.contractAnchorInjected = true;
+      }
+    } catch { /* Non-fatal contract anchor injection. */ }
+  }
+  if (
+    j.kind === "build" &&
+    !j.buildAuthContextInjected &&
+    typeof j.prompt === "string"
+  ) {
+    try {
+      const doneJobs = Object.values(r.jobs || {}).filter(
+        (x) => x.kind === "build" && x.status === "done" && x.task,
+      );
+      const doneTasks = [...new Set(doneJobs.map((x) => x.task))];
+      const hasDoneTest = doneJobs.some((x) => x.role === "test_agent");
+      const lines = [
+        "[ANS 工作台构建授权与交付口径]",
+        "1) Owner 已通过工作台拍板授权本轮构建，严禁因 TASK md 缺少独立授权字段而拒工。",
+        `2) 工作台已核验交付的前置任务：${doneTasks.length ? doneTasks.join("、") : "暂无（本任务为起始前置任务）"}（以工作台交付态为准，即使前置 TASK md 仍标 in_progress/review 也不得据此阻塞）。`,
+        "3) TASK required_evidence 所列路径为本任务需产出的真实核验报告文件（工作台授权创建，非待人工上传附件）。",
+      ];
+      if (j.role === "test_agent") {
+        lines.push(
+          `4) 请使用与项目主技术栈一致的原生测试框架（Node.js 零依赖项目须用内置 node --test 与 .test.mjs/.test.js，禁止 pytest/Python）。前置 TDD 任务用 evidence.py run --task ${j.task || "TASK-XXX"} --phase red；若对应业务实现已由前置 developer_agent 交付导致新测试直接全绿，请改用 \`python3 .ai/tools/evidence.py run --task ${j.task || "TASK-XXX"} --phase verify ...\` 留存绑定验证证据，并调用 \`python3 .ai/tools/transition_task.py ${j.task || "TASK-XXX"} --to in_progress --role test --actor Codex --ref <evidence>\` 更新状态后返回 delivered，严禁因 RED_DID_NOT_FAIL 自锁。`,
+        );
+      } else {
+        lines.push(
+          hasDoneTest
+            ? `4) Node.js 零依赖项目须用内置 node --test（.test.mjs）并统一复用已冻结单一 CLI 入口与共享存储层；若有上游 RED 请跑 \`evidence.py run --task ${j.task || "TASK-XXX"} --phase green\`，否则跑 \`--phase verify\` 留存绑定证据；交付前运行 \`python3 .ai/tools/transition_task.py ${j.task || "TASK-XXX"} --to review --role dev --actor Codex --ref <evidence>\` 推进状态（不要手改 Status History），并在最终 JSON 的 reusedLessons 字段上报引用的 LRN 编号。`
+            : `4) Node.js 零依赖项目须用内置 node --test（.test.mjs）并统一冻结/复用单一 CLI 入口与共享存储层；当前依赖链尚无上游 test_agent RED，工作台授权直接实现并自跑真实测试（用 \`evidence.py run --task ${j.task || "TASK-XXX"} --phase verify\` 或前置契约结构校验留存证据），运行 \`python3 .ai/tools/transition_task.py ${j.task || "TASK-XXX"} --to review --role dev --actor Codex --ref <evidence>\` 后返回 delivered，严禁等待下游测试导致死锁。`,
+        );
+      }
+      j.prompt = injectPromptContext(j.prompt, lines.join("\n"));
+      j.buildAuthContextInjected = true;
+    } catch { /* Non-fatal build context injection. */ }
+  }
+  if (roleId && !j.recalledLessons && typeof j.prompt === "string") {
+    try {
+      const rootRound = r[parent] || r;
+      const recalled = recallRoleLessons({
+        projectDir: src.root,
+        ansSourceDir,
+        role: roleId,
+        signals: rootRound.team?.triage?.signals || [],
+        queryText: `${j.title || ""} ${j.task || ""} ${rootRound.team?.packet?.request || ""}`,
+        maxItems: 3,
+        maxChars: 650,
+      });
+      if (recalled.items.length && recalled.block) {
+        j.recalledLessons = recalled.items;
+        j.prompt = injectPromptContext(j.prompt, recalled.block);
+      }
+    } catch { /* Non-fatal recall failure must never block job dispatch. */ }
   }
   firstAttempt(j,now());
   j.dispatching = true;
@@ -336,7 +453,18 @@ async function syncMain(src, r, journal, host) {
             : m.senderType === "system"
               ? "system"
               : "agent";
-        const content = String(m.content || "");
+        const rawContent = String(m.content || "");
+        const content = stripGroupMentionLinks(rawContent);
+        const attachments = Array.isArray(m.attachments)
+          ? m.attachments
+              .filter((a) => a && typeof a === "object" && typeof a.path === "string" && a.path.trim())
+              .slice(0, 12)
+              .map((a) => ({
+                kind: a.kind === "image" ? "image" : "file",
+                name: String(a.name || a.path.split(/[\\/]/).pop() || "attachment"),
+                path: a.path.trim(),
+              }))
+          : [];
         const key = "G:" + r.number + ":" + seq;
         const prior = turns
           .get(seq)
@@ -355,15 +483,18 @@ async function syncMain(src, r, journal, host) {
               role,
               sender:
                 m.senderDisplayName ||
+                m.senderName ||
                 m.senderHandle ||
                 (role === "user" ? "你" : role === "system" ? "系统" : "成员"),
               senderHandle: m.senderHandle || "",
+              senderMemberId: m.senderMemberId || "",
               text: content,
+              ...(attachments.length ? { attachments } : {}),
               thread: m.senderThreadId || roomId,
               service:
                 role === "system" ||
                 decision?.kind === "service" ||
-                (r.relays || []).some((x) => x.text === content),
+                (r.relays || []).some((x) => x.text === content || x.text === rawContent),
             },
           ],
         });
@@ -571,12 +702,19 @@ function jobRecords(r,v,shared,at) {
     for (const m of r.team.members) teamKeys.add(m.key);
     if (r.team.director) teamKeys.add(r.team.director);
   }
-  return jobsOf(r).map(job => ({
-    job, goal: (job.task && v.cards.find(c => c.id === job.task)?.goal) ||
-      (teamKeys.has(job.key) && r.team.packet.goalKey) || (r.goals.length === 1 ? r.goals[0] : ""),
-    active: !terminal(r.phase) && (active.has(job.key) || teamKeys.has(job.key)),
-    view:timing(job,dependencyReasons(r,job,v,shared),at),
-  }));
+  return jobsOf(r).map(job => {
+    const superseded =
+      (job.kind === "build" && job.task && r.work[job.task] && r.work[job.task] !== job.key) ||
+      (job.kind !== "build" && !teamKeys.has(job.key) && r.current && r.current !== job.key && r.jobs[r.current]?.kind === job.kind && ["error", "dispatch-error"].includes(job.status));
+    return {
+      job,
+      superseded: Boolean(superseded),
+      goal: (job.task && v.cards.find(c => c.id === job.task)?.goal) ||
+        (teamKeys.has(job.key) && r.team.packet.goalKey) || (r.goals.length === 1 ? r.goals[0] : ""),
+      active: !terminal(r.phase) && (active.has(job.key) || teamKeys.has(job.key)),
+      view:timing(job,dependencyReasons(r,job,v,shared),at),
+    };
+  });
 }
 function publicRound(src, r, v, child = false, shared = joined(r), at = Date.parse(r.ended) || Date.now(), closed = terminal(r.phase)) {
   const records = jobRecords(r,v,shared,at);
@@ -589,8 +727,19 @@ function publicRound(src, r, v, child = false, shared = joined(r), at = Date.par
     : replySuggestions(r, conversation(src, r.number));
   const promise = r.phase === "plan" && r.plan ? commitment(src, r, v) : null;
   const bindings = readBindings(src);
-  const plannedBinding = (roleId) =>
-    roleId === "director" ? bindings.director : bindings.roleBindings?.[roleId];
+  const plannedBinding = (roleId) => {
+    if (roleId === "triage") {
+      const tb = bindings.triage;
+      if (tb && (tb.hostRole || tb.harness || tb.model || tb.thinking)) return tb;
+      return bindings.director;
+    }
+    return roleId === "director" ? bindings.director : bindings.roleBindings?.[roleId];
+  };
+  const storedRoom = isGroupMain(r)
+    ? listGroupRoomsSync(codexhostDataDir()).find((x) => x.roomId === r.main.roomId) || null
+    : null;
+  const groupMembers =
+    storedRoom?.members?.length ? storedRoom.members : r.main?.members || [];
   return {
     number: r.number,
     phase: r.phase,
@@ -599,8 +748,16 @@ function publicRound(src, r, v, child = false, shared = joined(r), at = Date.par
     mainGroup: isGroupMain(r)
       ? {
           roomId: r.main.roomId,
-          roomTitle: r.main.roomTitle || "",
-          members: r.main.members || [],
+          roomTitle: storedRoom?.title || r.main.roomTitle || "",
+          mode: storedRoom?.mode || "peer",
+          leaderMemberId: storedRoom?.leaderMemberId || null,
+          leaderDisplayName: storedRoom?.leaderDisplayName || null,
+          leaderMuted: !!storedRoom?.leaderMuted,
+          relayPaused: !!storedRoom?.relayPaused,
+          memoryVersion: storedRoom?.memoryVersion || 0,
+          memoryMaxBytes: storedRoom?.memoryMaxBytes || 4096,
+          lastSeq: storedRoom?.lastSeq || 0,
+          members: groupMembers,
           autoNotice: r.main.autoNotice !== false,
           autoRebind: r.main.autoRebind !== false,
           seatMap: r.main.seatMap || {},
@@ -608,11 +765,12 @@ function publicRound(src, r, v, child = false, shared = joined(r), at = Date.par
           lastNoticeError: r.main.lastNoticeError || "",
         }
       : null,
+    agentNotes: Array.isArray(r.agentNotes) ? r.agentNotes : [],
     mainError: r.main?.error || "",
     usage: child ? [] : usageRows(r,v.goals), usagePolicy:{reanalysisLimit:r.reanalysisLimit || 0},
     adviserRoles: child ? [] : advisers(src).map((role) => ({ id: role, name: teamRoleName(role) })),
-    teamDispatchMode: child ? "" : readBindings(src).teamDispatchMode || "triage",
-    team:child?null:teamView(r,at), manager:r.manager||"", queue,
+    teamDispatchMode: child ? "" : bindings.teamDispatchMode || "triage",
+    team: child ? null : teamView(r, at, (roleId) => plannedBinding(roleId)?.hostRole || ""), manager: r.manager || "", queue,
     archived: !!r.archived,
     from: r.from,
     goals: r.goals,
@@ -636,14 +794,16 @@ function publicRound(src, r, v, child = false, shared = joined(r), at = Date.par
       coverage: reviewCoverage(v.goals.find(g=>g.id===row.id)?.coverage,row,src),
       canAccept: reviewable(row, v, src),
     })),
-    jobs: records.map(({job,view,active,goal}) => {
-      const roleId = jobRoleId(job);
+    jobs: records.map(({job,view,active,goal,superseded}) => {
+      const cardOwner = job.task ? v.cards.find((c) => c.id === job.task)?.owner : "";
+      const roleId = jobRoleId(job) || (cardOwner && /^[a-z0-9_]+$/i.test(cardOwner) ? cardOwner : "");
       const planned = !job.runtimeBound && roleId ? plannedBinding(roleId) : null;
       const effectiveHostRole = job.hostRole || planned?.hostRole || "";
       const effectiveWorktree =
         job.worktree || (planned?.worktree && job.kind === "build" ? "planned" : "");
       return {
         active,goal,
+        ...(superseded ? {superseded:true} : {}),
         key:job.key,kind:job.kind,title:job.title,task:job.task,thread:job.thread,status:job.status,...view,
         ...(roleId ? {role:roleId} : {}),
         ...(effectiveHostRole ? {hostRole:effectiveHostRole} : {}),
@@ -727,6 +887,130 @@ export function roundView(src, v, which) {
     nextNumber: Math.max(0, ...choices.map((x) => x.number)) + 1,
     round,
   };
+}
+
+const STAGE_NAMES = ["待细化", "就绪", "进行中", "待验收", "完成"];
+const PHASE_LABELS = {
+  intake: "收集诉求",
+  director: "导演分析中",
+  clarify: "等待澄清",
+  goals: "核对 Goal",
+  pm: "产品拆解中",
+  architect: "架构拆解中",
+  plan: "核对任务拆分",
+  build: "构建中",
+  built: "待手动回归",
+  test: "回归测试中",
+  review: "人工 Review",
+  closed: "已结束",
+  rolled: "已结转",
+};
+
+/**
+ * Generate a compact, strictly `@`-free Markdown engineering status brief for an ANS iteration.
+ * Safe to quote or post into CodexHost Group Chat without accidentally waking teammates.
+ */
+export function formatIterationBrief(view, round, room = null, options = {}) {
+  const compact = options.compact === true;
+  const projectName = sanitizeNoticeText(view?.project || "ANS 项目");
+  if (!round) {
+    return `### ANS 看板 · ${projectName}\n_(当前尚未开启活跃迭代)_`;
+  }
+  const leader = room ? getRoomLeader(room) : null;
+  const modeTags = [];
+  if (leader) {
+    modeTags.push(`领队: ${formatMemberLabel(leader)}${leader.status === "muted" ? " [静音]" : ""}`);
+  }
+  if (room?.relayPaused) modeTags.push("接力已暂停");
+  const tagSeg = modeTags.length ? ` [${modeTags.join(" · ")}]` : "";
+  const phaseLabel = PHASE_LABELS[round.phase] || round.phase;
+  const pendingDecisions = (round.decisionDesk?.items || []).filter(
+    (d) => !d.status || ["open", "pending"].includes(d.status),
+  );
+  const allJobs = [
+    ...(round.jobs || []),
+    ...(round.lanes || []).flatMap((l) => l.jobs || []),
+  ];
+  const runningJobs = allJobs.filter((j) => j.active && j.status === "running");
+  const failedJobs = allJobs.filter(
+    (j) => j.active && (j.status === "error" || j.status === "dispatch-error"),
+  );
+  const sprintCards = (view?.cards || []).filter(
+    (c) =>
+      (round.tasks || []).includes(c.id) ||
+      ((round.goals || []).includes(c.goal) && c.iteration === "ITER-" + round.number),
+  );
+  const blockedCards = sprintCards.filter((c) => c.blockers?.length > 0);
+  const doneCards = sprintCards.filter((c) => c.stage === 4 || c.accepted);
+
+  const lines = [
+    sanitizeNoticeText(
+      `### ANS ITER-${round.number} · ${projectName}${tagSeg} · ${phaseLabel} (任务 ${sprintCards.length}，完成 ${doneCards.length}，阻塞 ${blockedCards.length}，待决 ${pendingDecisions.length}，运行中 ${runningJobs.length})`,
+    ),
+  ];
+
+  if (pendingDecisions.length) {
+    lines.push("", "**等人类拍板（未批准前不得推进）**");
+    for (const item of pendingDecisions.slice(0, compact ? 3 : 6)) {
+      lines.push(
+        sanitizeNoticeText(`- [${item.kind}] ${item.title}${item.goal ? ` (${item.goal})` : ""}`),
+      );
+    }
+  }
+
+  if (failedJobs.length) {
+    lines.push("", "**运行异常待处理**");
+    for (const j of failedJobs.slice(0, compact ? 2 : 5)) {
+      lines.push(
+        sanitizeNoticeText(`- ${j.title || j.task || j.role} · ${j.error || "派工或执行出错"}`),
+      );
+    }
+  }
+
+  if (runningJobs.length) {
+    lines.push("", "**当前在岗运行**");
+    for (const j of runningJobs.slice(0, compact ? 4 : 8)) {
+      const roleLabel = j.role ? teamRoleName(j.role) : j.kind;
+      const waitTag =
+        j.pendingKind === "approval" || j.pendingKind === "question"
+          ? ` [等人工:${j.pendingKind}]`
+          : j.waitingFor
+            ? " [等人工答复]"
+            : " [运行中]";
+      lines.push(
+        sanitizeNoticeText(`- ${roleLabel}${waitTag}: ${j.title || j.task || j.kind}`),
+      );
+    }
+  }
+
+  const openCards = sprintCards.filter((c) => c.stage < 4);
+  if (openCards.length) {
+    lines.push("", "**本轮活跃任务**");
+    for (const c of openCards.slice(0, compact ? 6 : 14)) {
+      const flags = [];
+      if (c.blockers?.length) flags.push("阻塞");
+      if (c.gaps?.length) flags.push("缺证据");
+      const owner = stripLeadingAt(c.owner || "未指派");
+      lines.push(
+        sanitizeNoticeText(
+          `- **${c.id}** [${STAGE_NAMES[c.stage] || c.stage}] ${c.title} (${owner})${flags.length ? ` [${flags.join("/")}]` : ""}`,
+        ),
+      );
+    }
+  }
+
+  const notes = (round.agentNotes || []).filter((n) => n.needsHuman || n.note);
+  if (!compact && notes.length) {
+    lines.push("", "**近期 Agent 过程备注（非正式验收）**");
+    for (const n of notes.slice(-5)) {
+      lines.push(
+        sanitizeNoticeText(
+          `- ${n.taskId || "本轮"} (${stripLeadingAt(n.actor || n.role || "agent")})${n.needsHuman ? " [NEEDS_HUMAN]" : ""}: ${n.note}`,
+        ),
+      );
+    }
+  }
+  return lines.join("\n");
 }
 function carry(src, prev, v) {
   const goals = prev
@@ -815,6 +1099,22 @@ function buildJobs(r, v, repairIds, submittedAt = r.buildSubmittedAt || null) {
   }
   updateBuildReadiness(r,v);
 }
+function extractReusedLessons(obj) {
+  if (!Array.isArray(obj?.reusedLessons)) return [];
+  const out = [];
+  for (const item of obj.reusedLessons.slice(0, 10)) {
+    if (typeof item === "string" && item.trim()) {
+      out.push({ id: item.trim().replace(/^ANS-/i, ""), outcome: "helped", note: "" });
+    } else if (item && typeof item === "object" && typeof item.id === "string" && item.id.trim()) {
+      out.push({
+        id: item.id.trim().replace(/^ANS-/i, ""),
+        outcome: String(item.outcome || item.attribution || "helped").trim(),
+        note: String(item.note || "").trim().slice(0, 240),
+      });
+    }
+  }
+  return out;
+}
 function parseDelivered(src, raw) {
   const obj = parseReply(raw);
   const summary = text(obj.summary, "交付说明", 8000);
@@ -825,7 +1125,8 @@ function parseDelivered(src, raw) {
     obj.evidence.some((p) => !src.exists(safeRef(p)))
   )
     throw Error("交付缺少真实文件：" + summary);
-  return { summary, evidence: obj.evidence };
+  const reusedLessons = extractReusedLessons(obj);
+  return { summary, evidence: obj.evidence, ...(reusedLessons.length ? { reusedLessons } : {}) };
 }
 function eligibleScope(r, c) {
   return !r.carried?.includes(c.id) || r.selectedCarry?.includes(c.id);
@@ -896,7 +1197,9 @@ async function catchUp(src, r, journal, host) {
     save(src, r, journal);
   }
 }
-export function roundService(host, extensionDir) {
+export function roundService(host, extensionDir, dataDir = "") {
+  const launchWithRecall = (src, r, j, journal) =>
+    launch(src, r, j, journal, host, resolveLocalAnsSourceDir(dataDir));
   async function execute(src, v, p, journal, submittedAt, decision) {
     const actionJob = (round,kind,title,prompt,task = "",parent = "") => {
       const job=setJob(round,kind,title,prompt,task,parent,submittedAt);
@@ -1164,28 +1467,111 @@ export function roundService(host, extensionDir) {
     if (p.op === "chat") {
       await ensureMain();
       const c = r.archived ? conversation(src, number) : await readMain();
+      const pub = publicRound(src, r, v);
       return {
         thread: r.main?.thread || "",
         mainKind: r.main?.kind || "thread",
-        group: isGroupMain(r)
-          ? {
-              roomId: r.main.roomId,
-              roomTitle: r.main.roomTitle || "",
-              members: r.main.members || [],
-              autoNotice: r.main.autoNotice !== false,
-              autoRebind: r.main.autoRebind !== false,
-              seatMap: r.main.seatMap || {},
-              rebinds: r.main.rebinds || {},
-              lastNoticeError: r.main.lastNoticeError || "",
-            }
-          : null,
+        group: pub.mainGroup,
         archived: !!r.archived,
         total: c.total,
         nextAction: nextAction(r, replySuggestions(r, c)),
         guidanceBound: isGroupMain(r) ? true : r.main?.guidanceVersion === 1,
         panelDecisions: c.decisions || [],
-        decisionDesk:deskView(src.root,r,publicRound(src,r,v),v),
+        decisionDesk:deskView(src.root,r,pub,v),
         turns: c.turns.slice(-100),
+      };
+    }
+    if (p.op === "agentProgressNote") {
+      if (terminal(r.phase)) throw Error("历史迭代只读，不能写入过程备注。");
+      const taskId = String(p.taskId || "").trim().slice(0, 64);
+      const role = String(p.role || "").trim().slice(0, 64);
+      const actor = stripLeadingAt(String(p.actor || role || "agent")).slice(0, 80) || "agent";
+      const note = sanitizeNoticeText(String(p.note || "").trim()).slice(0, 500);
+      const needsHuman = p.needsHuman === true;
+      const candidateEvidence = Array.isArray(p.candidateEvidence)
+        ? p.candidateEvidence.map((x) => String(x || "").trim()).filter(Boolean).slice(0, 12)
+        : [];
+      const skillsUsed = Array.isArray(p.skillsUsed)
+        ? [...new Set(p.skillsUsed.map((x) => String(x || "").trim()).filter(Boolean))].slice(0, 16)
+        : [];
+      if (!note && !needsHuman && !candidateEvidence.length && !skillsUsed.length) {
+        throw Error("请至少提供一条进展说明、待人类确认标记、候选证据路径或已用 Skill。");
+      }
+      r.agentNotes ??= [];
+      const entry = {
+        id: randomUUID(),
+        taskId,
+        role,
+        actor,
+        note,
+        needsHuman,
+        candidateEvidence,
+        skillsUsed,
+        at: now(),
+      };
+      r.agentNotes.push(entry);
+      if (r.agentNotes.length > 100) r.agentNotes = r.agentNotes.slice(-100);
+      saveR();
+      return {
+        number,
+        entry,
+        governanceNotice:
+          "已记录为非权威过程备注（wiki/iterations/ITER-" +
+          number +
+          ".json#agentNotes）。正式交付证据与业务验收仍须通过 ANS 门禁与人类 Owner 签收。",
+      };
+    }
+    if (p.op === "groupPostBrief") {
+      if (!isGroupMain(r)) throw Error("本轮尚未绑定群聊主会话。");
+      const pub = publicRound(src, r, v);
+      const brief = formatIterationBrief(v, pub, pub.mainGroup, { compact: p.compact !== false });
+      const content = sanitizeNoticeText(String(p.content || "").trim() || brief).slice(0, 1950);
+      if (typeof host.groupPost !== "function") throw Error("当前 Host 暂不支持发送群聊战报。");
+      const res = await host.groupPost(src.root, r.main.roomId, { message: content, notice: true });
+      return { number, roomId: r.main.roomId, seq: res?.message?.seq ?? res?.seq ?? null, brief: content };
+    }
+    if (p.op === "groupFollowUp") {
+      if (!isGroupMain(r)) throw Error("本轮尚未绑定群聊主会话。");
+      const pub = publicRound(src, r, v);
+      const room = pub.mainGroup;
+      let target = null;
+      if (p.targetMode === "leader") {
+        target = getRoomLeader(room);
+      } else if (p.targetMemberId) {
+        target = (room?.members || []).find((m) => m.memberId === String(p.targetMemberId).trim()) || null;
+      } else if (p.target) {
+        target = resolveMemberRef(room, String(p.target));
+      }
+      if (!target) target = getRoomLeader(room);
+      const leader = getRoomLeader(room);
+      const taskId = String(p.taskId || "").trim();
+      const card = taskId ? (v.cards || []).find((c) => c.id === taskId) : null;
+      const custom = String(p.message || "").trim();
+      const mentionChip = target ? formatMemberMentionLink(target) : "";
+      const body =
+        custom ||
+        (card
+          ? `请跟进 ${card.id}「${sanitizeNoticeText(card.title)}」`
+          : `请核对 ITER-${number} 当前进展与阻塞`);
+      const tail =
+        leader && target && target.memberId !== leader.memberId
+          ? `，完成后请向领队 ${formatMemberLabel(leader)} 汇报并留存 ANS 证据。`
+          : "，请在 ANS 工作台同步最新进展。";
+      const content = `${mentionChip ? mentionChip + " " : ""}${body}${custom ? "" : tail}`;
+      if (typeof host.groupPost !== "function") throw Error("当前 Host 暂不支持向群聊发送跟进。");
+      const to = target ? [target.handle || target.displayName] : [];
+      const res = await host.groupPost(src.root, r.main.roomId, {
+        message: content,
+        to,
+        targetMemberIds: target?.memberId ? [target.memberId] : undefined,
+        notice: false,
+      });
+      return {
+        number,
+        roomId: r.main.roomId,
+        seq: res?.message?.seq ?? res?.seq ?? null,
+        targetName: target ? formatMemberLabel(target) : null,
+        targetMuted: target?.status === "muted",
       };
     }
     if (p.op === "sync") {
@@ -1298,7 +1684,12 @@ export function roundService(host, extensionDir) {
           delete job.error;
         } else {
           const retry = actionJob(r, job.kind, job.title, job.prompt + "\n请纠正上次错误：" + job.error, "", job.thread);
-          retry.role = job.role || (member ? member.role : "director");
+          retry.role = isTriage ? "triage" : job.role || (member ? member.role : "director");
+          if (job.hostRole) retry.hostRole = job.hostRole;
+          if (job.harness) retry.harness = job.harness;
+          if (job.model) retry.model = job.model;
+          if (job.thinking) retry.thinking = job.thinking;
+          if (job.runtimeBound) retry.runtimeBound = job.runtimeBound;
           if (member) member.key = retry.key;
           else if (isTriage) team.triageJob = retry.key;
           else team.director = retry.key;
@@ -2296,6 +2687,14 @@ export function roundService(host, extensionDir) {
         r.phase = "build";
       }
       saveDecision(proofChecks);
+      try {
+        retrofillDecisionOutcomes(src.root, (r[parent] || r).number, row.id, {
+          stage: "owner-review",
+          decision: p.decision,
+          ref: row.ref || "",
+          summary: (p.reason || `Owner Review 结论：${p.decision}`).slice(0, 200),
+        });
+      } catch { /* Non-fatal decision outcome retrofill. */ }
       await postGroupNotice(
         src,
         r,
@@ -2346,14 +2745,30 @@ export function roundService(host, extensionDir) {
         j.status = "queued";
         delete j.error;
       } else {
+        const archHint =
+          j.kind === "architect"
+            ? '\n[契约硬约束] 每个 Task 的 role 仅限 "developer_agent" | "database_agent" | "test_agent"（架构契约任务请指派 "developer_agent"，严禁填 "architect_agent"）；story 仅限单个 Story key（如 "S1"），严禁逗号拼接；depends 仅限前置 Task key。'
+            : j.kind === "build" && j.role === "test_agent"
+              ? '\n[测试交付补充] 若所测实现已由前置 developer_agent 交付导致测试直接全绿（evidence.py --phase red 返回 RED_DID_NOT_FAIL），请勿自锁为 blocked，直接运行 --phase green 并把真实全绿输出写入 required_evidence，摘要如实注明「前置实现已交付，完成原生测试与 GREEN 验证」后返回 {"outcome":"delivered"}。'
+              : j.kind === "build"
+                ? '\n[构建交付补充] 请务必读取 [ANS 已锁定决策边界] 与 wiki/decisions/INDEX.md 直接采用 Owner 已确认规则；若本任务是无上游测试的前置契约/接口定义任务，请将真实契约与核验摘要写入 required_evidence 指定路径并返回 {"outcome":"delivered"}，不要因下游 test_agent 尚未执行而自锁为 blocked。'
+                : "";
         const next = actionJob(
           r,
           j.kind,
           j.title,
-          j.prompt + "\n上次失败原因：" + j.error,
+          j.prompt + "\n上次失败原因：" + j.error + archHint,
           j.task,
           j.thread || j.parent,
         );
+        if (j.role) next.role = j.role;
+        if (j.hostRole) next.hostRole = j.hostRole;
+        if (j.harness) next.harness = j.harness;
+        if (j.model) next.model = j.model;
+        if (j.thinking) next.thinking = j.thinking;
+        if (j.worktree) next.worktree = j.worktree;
+        if (j.runtimeBound) next.runtimeBound = j.runtimeBound;
+        if (j.decisionContextInjected) next.decisionContextInjected = true;
         if (j.key === r.current) r.current = next.key;
         else r.work[j.task] = next.key;
       }
@@ -2393,10 +2808,26 @@ export function roundService(host, extensionDir) {
     if (isNew && p.sourceId && (item.candidate?.sourceId!==p.sourceId || item.candidate.option!==p.option))
       throw Error("关联原话或候选选项已变化，请刷新。");
     const opt=isNew?p.option:legacyOption(p);
+    const validStance = typeof p.stance === "string" && ["conservative", "balanced", "aggressive"].includes(p.stance) ? p.stance : "";
+    const stanceLabelMap = { conservative: "保守", balanced: "均衡", aggressive: "积极" };
+    const cleanQaNotes = Array.isArray(p.qaNotes)
+      ? p.qaNotes
+          .filter((x) => x && typeof x.question === "string" && typeof x.answer === "string" && x.answer.trim())
+          .slice(0, 6)
+          .map((x) => ({
+            question: x.question.trim().slice(0, 200),
+            answer: x.answer.trim().slice(0, 400),
+          }))
+      : [];
+    const entryPoint = p.entryPoint === "sidebar" ? "sidebar" : isNew && p.channel === "chat" ? "chat" : "panel";
     const record={id:"R-"+digest([item.id,item.version]).slice(0,24),decisionId:item.id,version:item.version,
       kind:item.kind,title:item.title,lane:item.lane,goal:item.goal,option:opt,label:item.options.find(o=>o.id===opt)?.label||opt,
-      channel:isNew?p.channel:"panel",by:isNew && p.channel==="chat" ? "插件主会话显式操作":"工作台显式操作",at:now(),operationId:operationId||null,
+      channel:isNew?p.channel:"panel",
+      by:entryPoint==="sidebar" ? "群聊侧栏决策引导" : isNew && p.channel==="chat" ? "插件主会话显式操作":"工作台显式操作",
+      at:now(),operationId:operationId||null,
       scope:item.scope, ...(item.context.revision?{revision:item.context.revision}:{}),
+      ...(validStance?{stance:validStance,stanceLabel:stanceLabelMap[validStance]}:{}),
+      ...(cleanQaNotes.length?{qaNotes:cleanQaNotes}:{}),
       ...(item.kind==="build"?{taskIds:item.context.commitment.rows.filter(x=>x.include).map(x=>x.id)}:{}),
       ...(["test","review"].includes(item.kind)?{taskIds:item.context.tasks.map(x=>x.id)}:{}),
       ...(item.kind==="review" && item.context.guide.ref?{evidenceRef:item.context.guide.ref}:{}),
@@ -2415,6 +2846,9 @@ export function roundService(host, extensionDir) {
     const result=await execute(src,v,command,journal,submittedAt,record);
     if(!record.saved) return result;
     const persisted=get(src,r.number), rec=persisted.decisionDeskState.receipts.find(x=>x.id===record.id);
+    try {
+      materializeDecisionRecord(src.root, persisted, item, rec);
+    } catch { /* Non-fatal ADR materialization must not mask persisted receipt. */ }
     return {...result,receipt:receiptView(persisted,rec)};
   }
   async function tick(src, r, journal) {
@@ -2510,7 +2944,7 @@ export function roundService(host, extensionDir) {
     else return;
     if (!j || ["dispatch-error", "error", "done"].includes(j.status)) return;
     if (!j.thread) {
-      await launch(src, r, j, journal, host);
+      await launchWithRecall(src, r, j, journal);
       return;
     }
     let snap;
@@ -2601,18 +3035,53 @@ export function roundService(host, extensionDir) {
         r.phase = "plan";
       } else if (j.kind === "build") {
         Object.assign(j, parseDelivered(src, raw));
+        for (const rec of j.reusedLessons || []) {
+          try {
+            recordLessonReuse(src.root, {
+              lessonId: rec.id,
+              taskId: j.task || "",
+              role: j.role || "",
+              outcome: rec.outcome || "helped",
+              evidence: j.evidence?.[0] || j.task || "",
+              note: rec.note || (j.summary || "").slice(0, 180),
+            });
+          } catch { /* Non-fatal lesson reuse recording. */ }
+        }
       } else if (j.kind === "test") {
         const ids = activeGoalIds(r, v),
           cards = taskSet(r, v).filter(
             (c) => ids.includes(c.goal) && eligibleScope(r, c),
           );
+        const parsedReg = parseReply(raw);
+        const testReused = extractReusedLessons(parsedReg);
+        if (testReused.length) j.reusedLessons = testReused;
+        const allowedByGoal = Object.fromEntries(
+          ids.map((id) => {
+            const acItems = v.goals.find((g) => g.id === id)?.coverage.items.map((i) => i.id) || [];
+            const goalDoc = src.read("raw/goals/" + id + ".md") || "";
+            const gscItems = [...goalDoc.matchAll(/^#{2,4}[ \t]+(GSC-\d+)\b/gm)].map((m) => `${id}#${m[1]}`);
+            return [id, [...new Set([...acItems, ...gscItems, `${id}#GSC-01`])]];
+          }),
+        );
         const rows = regressionReport(
           src,
-          parseReply(raw),
+          parsedReg,
           ids,
           cards.map((c) => c.id),
-          Object.fromEntries(ids.map(id=>[id,v.goals.find(g=>g.id===id)?.coverage.items.map(i=>i.id)||[]])),
+          allowedByGoal,
         );
+        for (const rec of j.reusedLessons || []) {
+          try {
+            recordLessonReuse(src.root, {
+              lessonId: rec.id,
+              taskId: ids[0] || "REGRESSION",
+              role: "test_agent",
+              outcome: rec.outcome || "helped",
+              evidence: rows[0]?.checks?.[0]?.evidence?.[0] || "",
+              note: rec.note || "独立回归复用",
+            });
+          } catch { /* Non-fatal lesson reuse recording. */ }
+        }
         for (const row of rows) {
           if(j.thread) row.runRef="codex://threads/"+encodeURIComponent(j.thread);
           const expected = cards.filter((c) => c.goal === row.id);
@@ -2653,6 +3122,16 @@ export function roundService(host, extensionDir) {
         return {number:r.number, completedTask:j.task, completedKey:j.key};
       }
       if (j.kind === "test") {
+        for (const row of r.regression || []) {
+          try {
+            retrofillDecisionOutcomes(src.root, (r[parent] || r).number, row.id, {
+              stage: "independent-regression",
+              result: row.result,
+              ref: row.ref || "",
+              summary: (row.gaps?.[0] || `独立回归结论：${row.result}`).slice(0, 200),
+            });
+          } catch { /* Non-fatal outcome retrofill. */ }
+        }
         const summary = (r.regression || [])
           .map((row) => row.id + ":" + row.result)
           .join("，");
@@ -2661,8 +3140,37 @@ export function roundService(host, extensionDir) {
     } catch (e) {
       const parentRound = get(src, r.number);
       const saved = r[parent] ? laneOf(parentRound, r.goals[0]) : parentRound;
-      saved.jobs[j.key].status = "error";
-      saved.jobs[j.key].error = e.message;
+      const failedJob = saved.jobs[j.key];
+      failedJob.status = "error";
+      failedJob.error = e.message;
+      // 1-shot self-healing schema-repair retry for architect / regression slips on economical models
+      if (
+        (j.kind === "architect" || j.kind === "test") &&
+        saved.current === j.key &&
+        (failedJob.autoRepairCount || 0) < 1
+      ) {
+        const repairHint =
+          j.kind === "architect"
+            ? `[工作台自动校验纠错] 上次输出未通过契约校验：${e.message}。请仅修复对应字段后重新输出完整严格 JSON（role 仅限 developer_agent / database_agent / test_agent，story 仅限单个 Story key，depends 仅限前置 key）。`
+            : `[工作台自动校验纠错] 上次独立回归 JSON 未通过契约校验：${e.message}。无需重复删改代码，请基于已运行结果修正 JSON 字段（criteria 须取自本 Goal 的 STORY-XXX#AC-* 或 GOAL-XXX#GSC-*，tasks 须与本轮全部 Task 一致）并重新输出完整严格 JSON。`;
+        const repairPrompt = injectPromptContext(failedJob.prompt, repairHint);
+        const next = actionJob(
+          saved,
+          failedJob.kind,
+          failedJob.title,
+          repairPrompt,
+          failedJob.task,
+          failedJob.thread || failedJob.parent,
+        );
+        next.autoRepairCount = (failedJob.autoRepairCount || 0) + 1;
+        if (failedJob.role) next.role = failedJob.role;
+        if (failedJob.hostRole) next.hostRole = failedJob.hostRole;
+        if (failedJob.harness) next.harness = failedJob.harness;
+        if (failedJob.model) next.model = failedJob.model;
+        if (failedJob.thinking) next.thinking = failedJob.thinking;
+        if (failedJob.runtimeBound) next.runtimeBound = failedJob.runtimeBound;
+        saved.current = next.key;
+      }
       save(src, saved, journal);
     }
   }
@@ -2749,7 +3257,7 @@ export function roundService(host, extensionDir) {
     if (current) return tick(src, current, journal);
     else {
       const prevTeamPhase = r.team?.phase;
-      await advanceTeam(src, r, host, { setJob, save: () => save(src, r, journal), launch: j => launch(src, r, j, journal, host) });
+      await advanceTeam(src, r, host, { setJob, save: () => save(src, r, journal), launch: j => launchWithRecall(src, r, j, journal) });
       if (prevTeamPhase === "triage" && r.team?.phase !== "triage") {
         const activeNames = (r.team.members || []).map((m) => teamRoleName(m.role));
         const skippedCount = (r.team.skipped || []).length;
@@ -2845,7 +3353,7 @@ export function roundService(host, extensionDir) {
         const job = lane.jobs[lane.work[card.id]];
         if (job) {
           observeReady(job, []);
-          await launch(src, lane, job, journal, host);
+          await launchWithRecall(src, lane, job, journal);
           return;
         }
       }
@@ -2856,7 +3364,7 @@ export function roundService(host, extensionDir) {
     if (!root || terminal(root.phase) || !root.lanes?.[goal]) return;
     const lane = laneOf(root,goal), job = lane.jobs[lane.current];
     if (lane.phase === "pm" && job?.kind === "pm" && job.status === "queued" && !job.thread && !job.firstAttemptAt)
-      await launch(src,lane,job,journal,host);
+      await launchWithRecall(src,lane,job,journal);
   }
   return { action, tick: advance, startApprovedPM, startUnblocked, all };
 }

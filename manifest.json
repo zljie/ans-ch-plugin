@@ -1,24 +1,111 @@
 {
   "manifestVersion": 2,
   "id": "ans-sprint",
-  "version": "1.10.2",
+  "version": "1.13.3",
   "name": {
     "en": "ANS Sprint Workbench",
     "zh-CN": "ANS 迭代工作台"
   },
   "description": {
-    "zh-CN": "在迭代内提出诉求，比较团队给出的三个 Goal 方案，选定后自动拆分，人工发起构建、回归与验收。",
-    "en": "Submit an iteration request, compare three team proposals, and choose a goal for automatic planning. Control build, regression and acceptance from the board."
+    "zh-CN": "在迭代内提出诉求、比较三方案、自动拆分并管控构建与验收；深度集成群聊领队协同、2.5D 实时工坊、Skill 矩阵观测与只读优先本地 MCP。",
+    "en": "Submit iteration requests, compare team proposals, plan tasks, and gate delivery with CodexHost Group Chat leader sync, live 2.5D agent workflow stage, Skill matrix telemetry, right-sidebar panel, and local read-only-first MCP."
   },
   "details": {
-    "zh-CN": "## 从诉求到 Goal\n开启本地项目迭代。在面板提交诉求或选取现有 Goal 草案，项目启用的岗位分别分析，导演汇总三个交付方案。比较范围、取舍和验收方式，采用一个方案、基于它补充或输入自己的方案。确认后产品经理和架构师接续拆解。\n\n## 执行与验收\n核对任务后启动构建，再单独启动回归。看板展示交接、证据和阻塞，业务验收由有权的人记录。未完成事项可结转至下一轮。\n\n## 主会话与交接\n在迭代主会话核对待办、提交决定并查看接手岗位。任务详情支持前置和后继跳转，Review 按标准展示有效证据与未完成项。按 Goal 查看用量与重算提醒。",
-    "en": "## From intake to a goal\nOpen an iteration in a local project. Submit a request or an existing goal draft for independent specialist analysis. The director proposes three delivery options with scope, tradeoffs and acceptance examples. Choose an option, amend it or propose your own. On confirmation the product manager and architect prepare stories and tasks.\n\n## Delivery and acceptance\nReview the planned tasks, then explicitly start build and regression. Inspect handoffs, evidence and blockers on the board. Record human acceptance and carry unfinished work into the next iteration.\n\n## Iteration decisions and handoffs\nReview the same pending decisions in iteration chat and on the board, and follow the resulting handoff. Inspect upstream and downstream tasks, evidence per acceptance criterion, and measured usage per goal."
+    "zh-CN": "## 从诉求到 Goal\n开启本地项目迭代。在面板提交诉求或选取现有 Goal 草案，主管按需分诊并汇总三个交付方案。确认后产品经理和架构师接续拆解。\n\n## 群体协同与 2.5D 实时工坊\n深度适配 CodexHost 群聊领队模式、共享群记忆同步、去 @ 防误唤醒战报与成员实时运行态；在「执行与交接」及群聊右侧栏通过 2.5D 实时工坊一眼看清每个 Agent 的工作流、交接与审批阻塞。\n\n## Skill 矩阵与本地 MCP\n直观展示项目与本机 Harness 的 Skill 装配矩阵、版本一致性及本轮派工/Hook 真实观测命中；内置只读优先本地 MCP（Streamable HTTP + SSE + Stdio），让群成员实时读取迭代态而不越权批准。",
+    "en": "## From intake to a goal\nOpen an iteration in a local project. Submit a request for director triage and three delivery proposals. On confirmation the product manager and architect prepare stories and tasks.\n\n## Group collaboration & 2.5D live workflow\nNative CodexHost Group Chat Leader Mode awareness, idempotent shared memory sync, @-free status notices, live member activity, right-sidebar panel, and a 2.5D isometric workflow stage showing live agent work and handoffs.\n\n## Skill matrix & local MCP\nSkill Duck-style matrix across ANS roles and installed harnesses with honest dispatch vs Hook usage counts, plus a local read-only-first MCP server (Streamable HTTP + SSE + stdio)."
   },
   "categories": [
     "workflow",
-    "tools"
+    "tools",
+    "integrations"
   ],
   "repository": "https://github.com/zljie/ans-ch-plugin",
+  "settingsSchema": [
+    {
+      "key": "projectDir",
+      "type": "string",
+      "label": {
+        "en": "Active ANS project directory",
+        "zh-CN": "当前连接的 ANS 项目目录"
+      },
+      "description": {
+        "en": "Local absolute path of the currently opened ANS project (updated automatically when switching projects in the workbench).",
+        "zh-CN": "当前工作台打开的本地 ANS 项目绝对路径（在工作台切换项目时自动维护）。"
+      },
+      "placeholder": {
+        "en": "/path/to/ans-project",
+        "zh-CN": "/path/to/ans-project"
+      },
+      "default": ""
+    },
+    {
+      "key": "mcpEnabled",
+      "type": "boolean",
+      "label": {
+        "en": "Enable local ANS MCP server",
+        "zh-CN": "启用本地只读优先 ANS MCP 服务"
+      },
+      "description": {
+        "en": "Expose read-only-first ANS iteration, task, and skill tools over 127.0.0.1 for Group Chat agents.",
+        "zh-CN": "在 127.0.0.1 上暴露 ANS 迭代、任务、技能矩阵与非权威进度上报 MCP 工具。"
+      },
+      "default": true
+    },
+    {
+      "key": "mcpPort",
+      "type": "number",
+      "label": {
+        "en": "Local MCP port",
+        "zh-CN": "本地 MCP 监听端口"
+      },
+      "description": {
+        "en": "Loopback TCP port for http://127.0.0.1:<port>/mcp (1024–65535).",
+        "zh-CN": "用于 http://127.0.0.1:<port>/mcp 的本机回环端口（1024–65535）。"
+      },
+      "min": 1024,
+      "max": 65535,
+      "step": 1,
+      "default": 39742
+    },
+    {
+      "key": "mcpToken",
+      "type": "string",
+      "label": {
+        "en": "Optional MCP Bearer token",
+        "zh-CN": "可选 MCP 访问令牌 (Bearer Token)"
+      },
+      "description": {
+        "en": "Leave empty for loopback-only access without token, or set a shared secret for Authorization: Bearer.",
+        "zh-CN": "留空表示仅本机回环访问；填写后要求请求携带 Authorization: Bearer <token>。"
+      },
+      "placeholder": {
+        "en": "Optional secret token",
+        "zh-CN": "可选密钥（默认留空）"
+      },
+      "default": ""
+    },
+    {
+      "key": "pollIntervalSec",
+      "type": "number",
+      "label": {
+        "en": "Sidebar sync interval (seconds)",
+        "zh-CN": "右侧栏实时同步间隔（秒）"
+      },
+      "description": {
+        "en": "How often the Group Chat right-sidebar panel polls for live activity and ANS updates (2–30s).",
+        "zh-CN": "群聊右侧栏可见时拉取实时运行态与 ANS 变更的频率（2–30 秒）。"
+      },
+      "min": 2,
+      "max": 30,
+      "step": 1,
+      "default": 3
+    }
+  ],
+  "web": {
+    "apiVersion": 1,
+    "entry": "web/index.mjs",
+    "style": "web/style.css"
+  },
   "page": {
     "apiVersion": 1,
     "entry": "page/index.mjs",

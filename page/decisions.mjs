@@ -1,4 +1,5 @@
 import { el, btn, dialog, errorLine } from "../shared/ui.mjs";
+import { buildDecisionGuide } from "../shared/decision-guide.mjs";
 import { coverageRows } from "./review.mjs";
 import { requestToken } from "./team.mjs";
 
@@ -39,13 +40,20 @@ function preview(item) {
 function resolveForm(shell, desk, item, channel, request, update) {
   const { d, content } = dialog(shell, "处理决定 · " + item.title);
   const c = item.context || {}, candidate = item.candidate;
+  const guide = buildDecisionGuide(item);
+  const choiceByOption = new Map();
+  for (const ch of guide?.choices || []) {
+    if (ch.actionType === "resolve" && !choiceByOption.has(ch.optionId)) {
+      choiceByOption.set(ch.optionId, ch);
+    }
+  }
   const f = el("form", { class: "decision-form" });
-  const options = el("fieldset", {}, el("legend", {}, "请选择处理方式"));
+  const options = el("fieldset", {}, el("legend", {}, "请选择处理方式（含 保守 / 均衡 / 积极 立场参考）"));
   const fields = el("div", {}), error = el("div", {});
   const ok = el("button", { type: "submit", class: "primary", disabled: true }, "确认并记录决定");
   let read, token = requestToken();
   f.addEventListener("input", () => { token = requestToken(); });
-  function select(option) {
+  function select(option, guidedChoice) {
     fields.replaceChildren(); error.replaceChildren();
     ok.disabled = !!option.disabledReason;
     const readers = [];
@@ -54,6 +62,30 @@ function resolveForm(shell, desk, item, channel, request, update) {
       readers.push(() => ({[name]:control.value.trim()}));
     };
     const initial = candidate?.option === option.id ? candidate.text || "" : "";
+    if (guidedChoice?.questions?.length) {
+      const qaWrap = el("div", { class: "decision-qa-box" },
+        el("small", { class: "muted" }, "问答引导确认（选填，将写入工作台决策留痕）"));
+      const qaInputs = guidedChoice.questions.map((q) => {
+        const inp = el("input", {
+          type: "text",
+          value: q.defaultAnswer || "",
+          placeholder: q.placeholder || "填写确认要点",
+          maxlength: 400,
+        });
+        qaWrap.append(el("label", {}, "Q：" + q.prompt, inp));
+        return () => ({ question: q.prompt, answer: inp.value.trim() });
+      });
+      fields.append(qaWrap);
+      readers.push(() => {
+        const notes = qaInputs.map((fn) => fn()).filter((x) => x.answer);
+        return {
+          ...(guidedChoice.stance ? { stance: guidedChoice.stance } : {}),
+          ...(notes.length ? { qaNotes: notes } : {}),
+        };
+      });
+    } else if (guidedChoice?.stance) {
+      readers.push(() => ({ stance: guidedChoice.stance }));
+    }
     if (item.kind === "goal" && option.id !== "__custom") {
       const name = el("input", {value:c.owner || "本轮项目管理者", required:true, maxlength:100});
       field("owner", "Goal 负责人", name);
@@ -101,12 +133,16 @@ function resolveForm(shell, desk, item, channel, request, update) {
   for (const option of item.options) {
     const radio = el("input", {type:"radio", name:"choice", value:option.id, required:true, disabled:!!option.disabledReason});
     const o = item.kind === "goal" && c.options?.find((x) => x.id === option.id);
-    options.append(el("label", {class:"decision-option"}, radio, el("strong", {}, (o ? "方案 " + o.id + " · " : "") + option.label + (o && c.recommended === o.id ? " · 导演推荐" : "")),
+    const guidedChoice = choiceByOption.get(option.id) || null;
+    const stanceBadge = guidedChoice?.stanceLabel
+      ? el("span", { class: "stance-pill is-" + guidedChoice.stance }, guidedChoice.stanceLabel)
+      : null;
+    options.append(el("label", {class:"decision-option"}, radio, stanceBadge, el("strong", {}, (o ? "方案 " + o.id + " · " : "") + option.label + (o && c.recommended === o.id ? " · 导演推荐" : "")),
       option.description && el("span", {}, option.description),
       o && el("span", {}, [o.outcome !== option.description && o.outcome, o.scope && "范围 · " + o.scope, o.tradeoff && "取舍 · " + o.tradeoff, o.verify && "验收 · " + o.verify].filter(Boolean).join("　")),
       option.disabledReason && el("span", {class:"warning"}, option.disabledReason)));
-    radio.onchange = () => select(option);
-    if (candidate?.option === option.id && !option.disabledReason) { radio.checked = true; select(option); }
+    radio.onchange = () => select(option, guidedChoice);
+    if (candidate?.option === option.id && !option.disabledReason) { radio.checked = true; select(option, guidedChoice); }
   }
   f.append(el("p", {}, item.title));
   const context = preview(item); if (context) f.append(context);
@@ -130,10 +166,17 @@ function resolveForm(shell, desk, item, channel, request, update) {
 
 function receiptRow(r) {
   const row = el("details", {class:"decision-receipt", "data-receipt-id":r.id},
-    el("summary", {}, (r.resultGoal || r.goal ? (r.resultGoal || r.goal) + " · " : "") + r.label + " · " + (stages[r.stage] || r.stage || "已记录")),
-    el("p", {}, [kindName[r.kind] || r.kind, r.channel === "chat" ? "主会话确认" : "面板确认", stamp(r.at)].filter(Boolean).join(" · ")),
+    el("summary", {}, (r.resultGoal || r.goal ? (r.resultGoal || r.goal) + " · " : "") + (r.stanceLabel ? "[" + r.stanceLabel + "] " : "") + r.label + " · " + (stages[r.stage] || r.stage || "已记录")),
+    el("p", {}, [kindName[r.kind] || r.kind, r.stanceLabel && "立场：" + r.stanceLabel, r.channel === "chat" ? "主会话确认" : "面板确认", stamp(r.at)].filter(Boolean).join(" · ")),
     el("small", {}, "决定 " + r.decisionId + " · 版本 " + r.version));
   if (r.text || r.reason) row.append(el("p", {}, "说明 · " + (r.text || r.reason)));
+  if (Array.isArray(r.qaNotes) && r.qaNotes.length) {
+    row.append(
+      el("div", { class: "decision-qa-trail" },
+        ...r.qaNotes.map((x) => el("p", {}, el("strong", {}, "Q: "), x.question, " → ", el("strong", {}, "A: "), x.answer)),
+      ),
+    );
+  }
   if (r.owner) row.append(el("p", {}, "指定 Goal 负责人 · " + r.owner));
   if (r.signedOwner) row.append(el("p", {}, "正本签收人 · " + r.signedOwner));
   if (r.sourceId) row.append(el("p", {}, "答复来源 · " + r.sourceId +

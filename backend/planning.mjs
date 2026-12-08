@@ -387,7 +387,10 @@ export function preview(src, args, roundNumber) {
       field(e, "handoff") +
       "\n复核：" +
       method +
-      "\n\n## Execution Evidence\n\n## Status History\n";
+      "\n\n## Execution Evidence\n\n## Status History\n\n| at | from | to | role | actor | ref |\n|---|---|---|---|---|---|\n" +
+      (canStart
+        ? "| " + (start || new Date().toISOString().slice(0, 10)) + " | proposed | ready | tech | ans-workbench | " + iteration + " |\n"
+        : "");
     tasks.set(tid, { f: task });
     changes.push({ path: tr, before: null, after: tf });
   }

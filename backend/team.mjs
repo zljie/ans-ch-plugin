@@ -30,6 +30,7 @@ export function checkContractReply(obj) {
 
 export function teamRoleName(role) {
   if (role === "director") return "主管/导演";
+  if (role === "triage") return "主管分诊";
   return teamRoles[role] || role;
 }
 export function advisers(src) {
@@ -118,12 +119,13 @@ export function triagePrompt(packet, availableRoles, policySignals) {
     "\n你是迭代主管/导演。先做轻量分诊，**按实际情况只唤醒真正有必要的专业岗位，禁止事无巨细拉全员陪跑**。" +
     "请仔细判断诉求性质：" +
     "1) 如果是文档整理、经验总结、方案复盘、纯调研梳理、轻量文案调整，不需要拉 DBA/运维/测试/开发陪跑，可以直接令 selectedRoles=[] 并在 directResult 中直接给出三个实质不同的方案，或仅唤醒 1 个最相关岗位；" +
-    "2) 只有确实涉及接口/跨模块边界时才唤醒架构，涉及表结构/数据迁移时必须唤醒 DBA，涉及行为变更/缺陷回归时唤醒开发与测试，涉及发布/监控/高危生产操作时必须唤醒运维；" +
+    "2) 只有确实涉及接口/跨模块边界时才唤醒架构，涉及 SQL 表结构/数据库迁移时必须唤醒 DBA，涉及行为变更/缺陷回归时唤醒开发与测试，涉及发布/监控/高危生产操作时必须唤醒运维；" +
+    "信号判定边界：纯本地 JSON/文件持久化且无 SQL 数据库表结构或迁移时，禁止输出 database_schema；纯本地命令行工具且不涉及生产部署或常驻服务变更时，禁止输出 runtime_change 或 production_deploy；" +
     "3) 对每个未唤醒的岗位，在 skipped 中用一行简短说明跳过理由。" +
     "返回严格 JSON：" +
     '{"signals":["docs_or_summary"],"summary":"一句话分诊结论","selectedRoles":["product_agent"],"skipped":{"database_agent":"无表结构变更"},' +
     '"directResult":null}。' +
-    '仅当 selectedRoles 为空数组 [] 时，可在 directResult 中直接给出完整三方案（格式同导演汇总：{"goal":{"title":"...","outcome":"...","scope":"...","constraints":"...","success":"..."},"options":[{"id":"A","title":"...","outcome":"...","scope":"...","tradeoff":"...","verify":"...","roles":["director"]}],"recommended":"A","reason":"...","revisionNote":"..."}，options 恰好三项）。\n' +
+    '仅当 selectedRoles 为空数组 [] 时，可在 directResult 中直接给出完整三方案（格式同导演汇总：{"goal":{"title":"...","outcome":"...","scope":"...","constraints":"...","success":"..."},"options":[{"id":"A","stance":"conservative","title":"...","outcome":"...","scope":"...","tradeoff":"...","verify":"...","questions":["需向人确认的关键问题"],"roles":["director"]}],"recommended":"B","reason":"...","revisionNote":"..."}，options 恰好三项，分别对应 保守 conservative、均衡 balanced、积极 aggressive 三种策略取舍）。\n' +
     JSON.stringify({ packet, availableRoles: rosterDesc, signals: policySignals })
   );
 }
@@ -168,7 +170,7 @@ export function parseTriage(raw, availableRoles, src, packet) {
     try {
       directResult = choices(
         JSON.stringify(obj.directResult),
-        ["director", ...availableRoles],
+        ["director", "triage", ...availableRoles],
         packet,
       );
     } catch {
@@ -194,12 +196,12 @@ export function brief(role, packet) {
 }
 
 export function synthesis(packet, reports) {
-  return rules + (packet.approvedContract ? "\n" + contractRule : "") + "\n你是团队导演。结合所有岗位的真实意见，为当前诉求给出三个实质不同、可实施的交付方向。保留已经确认的条件，说明方案的成本和可验证行为，标注相关岗位。"
+  return rules + (packet.approvedContract ? "\n" + contractRule : "") + "\n你是团队导演。结合所有岗位的真实意见，为当前诉求给出三个实质不同、可实施的交付方向，分别明确对应「保守（conservative，最小改动/风险最低）」「均衡（balanced，范围与成本平衡）」「积极（aggressive，完整一步到位/扩展性更强）」三种策略立场。保留已经确认的条件，说明方案的成本和可验证行为，标注相关岗位，并为每个方案附 1–2 个帮助用户拍板确认目标边界的简短问答。"
     + "若用户自定义交付方向，应在三个选项中明确列出其方向。若与已确认约束冲突，说明冲突和最接近的可行调整。若基于某个方案补充，保留其适用要求，标明哪些变化来自用户。避免虚构完成状态或数据。历史待办仅作背景，禁止把其他诉求并入这个 Goal。"
     + "Goal 和方案各字段用一行简短文字，最好各 80 字内。goal.scope/success 写共同的范围和验收，方案只写各自增加的部分，不重复原有条款；结合后每个字段须在 600 字以内。返回 "
     + '{"goal":{"title":"名称","outcome":"交付目的","scope":"共同范围","constraints":"保护约束","success":"共同验收"},'
-    + '"options":[{"id":"A","title":"名称","outcome":"交付效果","scope":"方案范围","tradeoff":"代价或适用条件","verify":"验收实例","roles":["product_agent"]}],'
-    + '"recommended":"A","reason":"推荐理由","revisionNote":"如何回应本次输入"}。options 恰好三项。\n'
+    + '"options":[{"id":"A","stance":"conservative","title":"名称","outcome":"交付效果","scope":"方案范围","tradeoff":"代价或适用条件","verify":"验收实例","questions":["待用户确认的关键问题"],"roles":["product_agent"]}],'
+    + '"recommended":"B","reason":"推荐理由","revisionNote":"如何回应本次输入"}。options 恰好三项，stance 依次为 conservative / balanced / aggressive。\n'
     + JSON.stringify({ packet, reports });
 }
 
@@ -249,6 +251,12 @@ export function choices(raw, roles, packet) {
       candidate[key] = oneLine(option[key], key);
     if (!/^[A-Z0-9_-]{1,24}$/.test(candidate.id) || !Array.isArray(option.roles) || !option.roles.length ||
       option.roles.some(role => !roles.includes(role))) throw Error("方案编号或岗位来源无效。");
+    const rawStance = typeof option.stance === "string" ? option.stance.trim().toLowerCase() : "";
+    if (["conservative", "balanced", "aggressive"].includes(rawStance)) candidate.stance = rawStance;
+    if (Array.isArray(option.questions)) {
+      const qs = option.questions.map(q => typeof q === "string" ? q.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 200) : "").filter(Boolean).slice(0, 3);
+      if (qs.length) candidate.questions = qs;
+    }
     if (packet) selectedGoal(packet, result, candidate, packet.goalKey);
     result.options.push({ ...candidate, roles: [...new Set(option.roles)] });
   }
@@ -264,9 +272,11 @@ export function teamStamp(t) {
   return digest([t.id, t.revision, t.packet, t.result || null]);
 }
 
-function jobView(job,at) {
+function jobView(job, at, plannedHostRole = "") {
+  const hostRole = job.hostRole || plannedHostRole || "";
   return { ...timing(job,[],at), key: job.key, status: job.status, thread: job.thread || "", error: job.error || "",
-    queuedAt: job.created || "", checkedAt: job.checked || null, waitingFor: job.waitingFor || "" };
+    queuedAt: job.created || "", checkedAt: job.checked || null, waitingFor: job.waitingFor || "",
+    ...(hostRole ? { hostRole } : {}) };
 }
 
 export function waitingFor(snap) {
@@ -274,17 +284,26 @@ export function waitingFor(snap) {
   if (!pending || (Array.isArray(pending) && !pending.length)) return "";
   if (typeof pending === "object" && !Object.keys(pending).length) return "";
   const requests = Array.isArray(pending) ? pending : [pending];
-  const questions = requests.flatMap(request => request?.questions || [request]);
-  const labels = questions.map(q => typeof q === "string" ? q : q?.question || q?.text || q?.title)
+  const questions = requests.flatMap(request => {
+    const inner = request?.request && typeof request.request === "object" ? request.request : request;
+    if (Array.isArray(inner?.questions) && inner.questions.length) return inner.questions;
+    if (Array.isArray(request?.questions) && request.questions.length) return request.questions;
+    return [inner];
+  });
+  const labels = questions.map(q => typeof q === "string" ? q : q?.question || q?.title || q?.text)
     .filter(q => typeof q === "string" && q.trim());
   return labels.length ? labels.join(" · ").slice(0, 1000) : "在等会话答复";
 }
 
-export function teamView(r,at = Date.now()) {
+export function teamView(r, at = Date.now(), resolveHostRole = null) {
   const t = r.team;
   if (!t) return null;
+  const planned = (roleId, job) =>
+    !job || job.runtimeBound || typeof resolveHostRole !== "function"
+      ? ""
+      : resolveHostRole(roleId) || "";
   const rows = t.members.map(({ role, key }) => ({
-    role, name: teamRoleName(role), ...jobView(r.jobs[key],at), report: r.jobs[key].report || null,
+    role, name: teamRoleName(role), ...jobView(r.jobs[key], at, planned(role, r.jobs[key])), report: r.jobs[key].report || null,
   }));
   const d = r.jobs[t.director];
   const tr = t.triageJob ? r.jobs[t.triageJob] : null;
@@ -292,11 +311,11 @@ export function teamView(r,at = Date.now()) {
     id: t.id, revision: t.revision, phase: t.pending ? (t.pendingOptions?.dispatchMode === "triage" ? "triage" : "analysis") : t.phase, pending: !!t.pending,
     mode: t.mode || "all",
     availableRoles: (t.availableRoles || t.members.map(m => m.role)).map(role => ({ role, name: teamRoleName(role) })),
-    triageJob: tr ? jobView(tr, at) : null,
+    triageJob: tr ? jobView(tr, at, planned("triage", tr)) : null,
     triage: t.triage || null,
     skipped: (t.skipped || []).map(s => ({ ...s, name: s.name || teamRoleName(s.role) })),
     goalKey: t.packet.goalKey || "", contractRef: t.packet.approvedContract?.ref || "", request: t.packet.request, feedback: (t.pending || t.packet).feedback || "",
-    owner: r.manager || t.packet.owner || "", members: rows, director: d ? jobView(d,at) : null,
+    owner: r.manager || t.packet.owner || "", members: rows, director: d ? jobView(d, at, planned("director", d)) : null,
     result: t.pending ? null : t.result || null, hash: teamStamp(t), selected: t.selected || null,
   };
 }
@@ -352,7 +371,7 @@ export function queueTeam(r, packet, availableRoles, setJob, contextStamp, optio
       r.main?.thread || "",
       packet.submittedAt || null,
     );
-    triageJob.role = "director";
+    triageJob.role = "triage";
     if (packet.decisionReceipt) triageJob.decisionReceipt = packet.decisionReceipt;
     r.team = {
       id: r.number + "-" + revision,

@@ -137,7 +137,7 @@ export async function chooseProject(shell, api, invoke, onEnter, onSample) {
                     "ANS 已就绪，进入后继续本项目的迭代。",
                   ),
                 );
-              if (!info.ready)
+              if (!info.ready) {
                 form.append(
                   el(
                     "div",
@@ -152,7 +152,9 @@ export async function chooseProject(shell, api, invoke, onEnter, onSample) {
                       ? "沿用这个目录中的 ANS 工作流。确认后将项目配置追加到 AGENTS.md。"
                       : "启用 AI-Native-Scrum。确认后将按当前 ANS 仓库源运行初始化脚本、校验工作流，并补齐 AGENTS.md 的项目配置与技能入口。",
                   ),
-                  !info.framework &&
+                );
+                if (!info.framework)
+                  form.append(
                     btn(
                       "配置 ANS 仓库源（本地 / 远程）",
                       () =>
@@ -161,7 +163,8 @@ export async function chooseProject(shell, api, invoke, onEnter, onSample) {
                         }),
                       "textbtn",
                     ),
-                );
+                  );
+              }
               const message = el("p", { role: "status" }),
                 ok = el(
                   "button",

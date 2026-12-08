@@ -5,6 +5,14 @@ import { atomic } from "./transaction.mjs";
 import { readMeters } from "./meters.mjs";
 import { codexRequest } from "./catalog.mjs";
 import { readStoredGroupRooms, readStoredGroupMessages } from "./harness.mjs";
+import {
+  HostGroupBridge,
+  formatMemberMentionLink,
+  getGroupRoom,
+  resolveHostDataDir,
+  resolveMemberRef,
+  sanitizeNoticeText,
+} from "./group-bridge.mjs";
 function cli(args, input, root) {
   return new Promise((resolve, reject) => {
     const env = { ...process.env };
@@ -178,6 +186,7 @@ export const nativeThreads = {
         const roomId = item.roomId || item.room?.roomId || "";
         const stored = storedById.get(roomId);
         return {
+          ...(stored || {}),
           roomId,
           title: item.title || item.room?.title || stored?.title || "未命名群聊",
           defaultCwd: item.defaultCwd || stored?.defaultCwd || "",
@@ -223,7 +232,7 @@ export const nativeThreads = {
       throw err;
     }
   },
-  async groupPost(root, roomId, { message, to = [], notice = false }) {
+  async groupPost(root, roomId, { message, to = [], targetMemberIds = [], notice = false }) {
     const args = ["group", "post", roomId];
     if (notice) {
       args.push("--notice");
@@ -234,12 +243,37 @@ export const nativeThreads = {
       }
     }
     args.push("--message-file", "-");
+    const wire = notice ? sanitizeNoticeText(String(message || "")) : String(message || "");
     try {
-      return await cli(args, message, root);
+      return await cli(args, wire, root);
     } catch (err) {
       if (/unknown command ['"]?group['"]?/i.test(err.message)) {
+        const hostDataDir = resolveHostDataDir();
+        const bridge = new HostGroupBridge({ hostDataDir });
+        const st = await bridge.getBridgeStatus();
+        if (st.available) {
+          let ids = Array.isArray(targetMemberIds) ? [...targetMemberIds] : [];
+          let content = wire;
+          if (!notice && !ids.length && Array.isArray(to) && to.length) {
+            const room = await getGroupRoom(hostDataDir, roomId);
+            if (room) {
+              const resolved = to.map((ref) => resolveMemberRef(room, ref)).filter(Boolean);
+              ids = [...new Set(resolved.map((m) => m.memberId))];
+              if (resolved.length && !content.includes("group-member://")) {
+                const links = resolved.map((m) => formatMemberMentionLink(m)).filter(Boolean).join(" ");
+                if (links) content = `${links} ${content}`;
+              }
+            }
+          }
+          return bridge.postGroupMessage({
+            roomId,
+            content,
+            targetMemberIds: notice ? undefined : ids,
+            notice,
+          });
+        }
         throw Error(
-          "当前本机 CodexHost CLI 尚未开放 `codexhost group post`，请升级 CodexHost 后在群聊发言。",
+          "当前本机 CodexHost CLI 尚未开放 `codexhost group post` 且外部 API 未就绪，请确认 Host 运行后重试。",
         );
       }
       throw err;

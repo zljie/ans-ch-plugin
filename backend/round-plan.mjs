@@ -130,17 +130,27 @@ export function techTasks(obj, stories, cards, carried = []) {
         depends: list(t.depends, "depends", true),
         evidence: list(t.evidence, "evidence").map(safeRef),
       };
-      if (
-        !roles.includes(task.role) ||
-        !stories.some((s) => s.key === task.story) ||
-        !["P0", "P1", "P2", "P3"].includes(task.priority)
-      )
-        throw Error("Task 角色、优先级或 Story 无效");
-      if (
-        seen.has(task.key) ||
-        task.depends.some((d) => !seen.has(d) && !cards.some((c) => c.id === d))
-      )
-        throw Error("Task 编号或依赖次序无效");
+      if (!roles.includes(task.role))
+        throw Error(
+          `Task ${task.key} 的 role="${task.role}" 无效：仅允许 ${roles.join(" / ")}（架构契约/接口设计类任务请指派 developer_agent，严禁填 architect_agent）`,
+        );
+      if (!stories.some((s) => s.key === task.story))
+        throw Error(
+          `Task ${task.key} 的 story="${task.story}" 无效：必须填单个 Story key（可用：${stories.map((s) => s.key).join("、")}），严禁逗号拼接多 Story`,
+        );
+      if (!["P0", "P1", "P2", "P3"].includes(task.priority))
+        throw Error(
+          `Task ${task.key} 的 priority="${task.priority}" 无效：仅允许 P0 / P1 / P2 / P3`,
+        );
+      if (seen.has(task.key))
+        throw Error(`Task 编号 ${task.key} 重复`);
+      const badDeps = task.depends.filter(
+        (d) => !seen.has(d) && !cards.some((c) => c.id === d),
+      );
+      if (badDeps.length)
+        throw Error(
+          `Task ${task.key} 的 depends(${badDeps.join(",")}) 引用了未前置定义的任务，请按拓扑先后顺序排列`,
+        );
       if (task.existingTask) {
         const c = cards.find((c) => c.id === task.existingTask);
         const story = stories.find((s) => s.key === task.story);
@@ -158,8 +168,9 @@ export function techTasks(obj, stories, cards, carried = []) {
   const reused = rows.map((t) => t.existingTask).filter(Boolean);
   if (new Set(reused).size !== reused.length)
     throw Error("同一结转 Task 只能拆分一次");
-  if (stories.some((s) => !rows.some((t) => t.story === s.key)))
-    throw Error("存在未分解的 Story");
+  const uncovered = stories.filter((s) => !rows.some((t) => t.story === s.key)).map((s) => s.key);
+  if (uncovered.length)
+    throw Error("存在未分解的 Story：" + uncovered.join("、"));
   return rows;
 }
 
@@ -363,8 +374,12 @@ export function regressionReport(src, obj, goalIds, taskIds, criterionIds = {}) 
       if (!evidence.length || evidence.some((ref) => !src.exists(ref)))
         gaps.push("缺少可读取的验证证据：" + c.step);
       const criteria = c.criteria === undefined ? [] : list(c.criteria,"验收标准",true);
-      if (criteria.some(key => !(criterionIds[id] || []).includes(key)))
-        throw Error("回归步骤含未绑定到本 Goal 的验收标准");
+      const allowedCriteria = criterionIds[id] || [];
+      const badCriteria = criteria.filter(key => !allowedCriteria.includes(key));
+      if (badCriteria.length)
+        throw Error(
+          `回归步骤含未绑定到本 Goal 的验收标准：${badCriteria.join("、")}（允许：${allowedCriteria.slice(0, 12).join("、")}）`,
+        );
       return { ...clean(c, ["step", "expected", "observed"]), evidence, ...(criteria.length ? {criteria:[...new Set(criteria)]} : {}) };
     });
     const tasks = list(g.tasks, "tasks", true);

@@ -131,7 +131,8 @@ async function run(harness) {
     assert.equal(browser.contexts()[0].pages().length, 1);
     assert.equal(await page.locator("dialog[open]").count(), 0);
     assert.equal(await f.state().then((r) => r.team.revision), 1);
-    assert.equal(f.calls.filter((j) => j.kind === "adviser").length, 6);
+    assert.equal(f.calls.filter((j) => j.kind === "triage").length, 1);
+    assert.equal(f.calls.filter((j) => j.kind === "adviser").length, 2);
     assert.equal(f.calls.filter((j) => j.kind === "synthesis").length, 1);
     if (process.env.ANS_TEST_PC_SHOT)
       await page.screenshot({ path: process.env.ANS_TEST_PC_SHOT });
@@ -161,7 +162,7 @@ async function run(harness) {
     console.log(
       "PASS " +
         process.version +
-        " · 1440×900 Chromium · one existing Goal click, one request, six advisers, three automatically displayed options, viewing results does not dispatch, custom-only text input, no approval",
+        " · 1440×900 Chromium · one existing Goal click, one request, triage + two selected advisers, three automatically displayed options, viewing results does not dispatch, custom-only text input, no approval",
     );
   } finally {
     await browser?.close();

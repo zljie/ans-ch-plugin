@@ -3,6 +3,8 @@ import { coverageRows } from "./review.mjs";
 import { standupPanel, retroPanel } from "./agile.mjs";
 import { chooseProject } from "./projects.mjs";
 import { openHarnessStudio } from "./harness.mjs";
+import { renderWorkflowStage } from "./workflow-stage.mjs";
+import { renderCompactSkillStrip } from "./skill-matrix.mjs";
 import {
   el,
   btn,
@@ -50,6 +52,7 @@ export function mount(root, api) {
   let syncing = null,
     lastSyncKey = "",
     lastSyncAt = 0;
+  let skillsCache = { key: "", data: null, loading: false };
   let selectedRound = 0,
     focusedGoal = "";
   let context = 0, directory, lastRead = null, stale = false, mounted = true;
@@ -63,6 +66,7 @@ export function mount(root, api) {
     lastRead = null;
     stale = false;
     focusedGoal = goalId = lastSyncKey = "";
+    skillsCache = { key: "", data: null, loading: false };
     mode = "current";
     section = "board";
     blocked = false;
@@ -726,6 +730,24 @@ export function mount(root, api) {
           reviewCards.filter((c) => !c.accepted), "carry",
         ),
         round
+          ? el(
+              "section",
+              { class: "review-block", "data-round-target": "evolution" },
+              el("h3", {}, "决策谱系与角色经验沉淀"),
+              el("p", { class: "muted" }, "把本轮拍板（DEC-*.md）、结果回填与各岗位踩坑沉淀为可召回经验，持续反哺上游 ANS。"),
+              btn(
+                "打开组织进化与角色经验台",
+                () =>
+                  openHarnessStudio(shell, rpc, {
+                    expectedRoot: rootAtDraw,
+                    initialTab: "evolution",
+                    onChanged: () => reload(),
+                  }),
+                "textbtn",
+              ),
+            )
+          : null,
+        round
           ? retroPanel(
               shell,
               round,
@@ -785,16 +807,74 @@ export function mount(root, api) {
       projectBar.replaceChild(history, projectBar.lastChild);
     }
     const flow = !model.sample && model.writeable
-      ? roundPanel(shell, model, call, reload, focusedGoal, id => navigate(id ? "runs" : "plan", {goal:id}), {section,navigate})
+      ? roundPanel(shell, model, call, reload, focusedGoal, id => navigate(id ? "runs" : "plan", {goal:id}), {section,navigate,api})
       : null;
     const openCard = id => {
       const card = model.cards.find(c => c.id === id);
       if (card && sameBoard()) detail(card,sprint);
     };
+    const skillsKey = model.root + "/" + selectedRound;
+    function ensureSkillsLoaded(redrawAfter = true) {
+      if (model.sample || !model.root) return Promise.resolve(null);
+      if (skillsCache.key === skillsKey && skillsCache.data) return Promise.resolve(skillsCache.data);
+      if (skillsCache.key === skillsKey && skillsCache.loading) return Promise.resolve(null);
+      skillsCache = { key: skillsKey, data: null, loading: true };
+      return rpc("skillsOverview", { number: selectedRound, scope: "project" })
+        .then((res) => {
+          if (sameBoard() && skillsCache.key === skillsKey) {
+            skillsCache = { key: skillsKey, data: res, loading: false };
+            if (redrawAfter && section === "runs") draw();
+          }
+          return res;
+        })
+        .catch(() => {
+          if (skillsCache.key === skillsKey) skillsCache.loading = false;
+          return null;
+        });
+    }
+    const buildStudio = (skillsOverride = null) =>
+      renderWorkflowStage({
+        model,
+        api,
+        skillsData: skillsOverride || (skillsCache.key === skillsKey ? skillsCache.data : null),
+        onSyncMemory: (roomId) =>
+          rpc("groupSyncMemory", {
+            roomId,
+            projectDir: model.root,
+            iterationNumber: selectedRound,
+          }).then((res) => {
+            void refresh();
+            return res;
+          }),
+        onPostBrief: (roomId) =>
+          rpc("groupPostBrief", { roomId, projectDir: model.root }),
+        onFollowUp: (args) =>
+          rpc("groupFollowUp", { ...args, projectDir: model.root }),
+        onOpenCard: openCard,
+      });
+    const openStudioDialog = async () => {
+      const { d, content: dc } = dialog(shell, "2.5D 群体协同实时工坊", true);
+      d.classList.add("harness-studio-dialog");
+      const loadedSkills = await ensureSkillsLoaded(false);
+      if (!d.open) return;
+      dc.replaceChildren(
+        buildStudio(loadedSkills),
+        loadedSkills &&
+          renderCompactSkillStrip(shell, loadedSkills, () => {
+            d.close();
+            void openHarnessStudio(shell, rpc, {
+              expectedRoot: model.root,
+              initialTab: "skills",
+              onChanged: () => refresh(),
+            });
+          }),
+      );
+    };
     const attention = full ? attentionBar(round,navigate,openCard) : null;
     if (!model.sample)
       projectBar.append(
         btn("刷新", () => refresh(), "textbtn"),
+        btn("2.5D 协同", () => void openStudioDialog(), "textbtn"),
         btn(
           "驾驭资产",
           () =>
@@ -807,11 +887,25 @@ export function mount(root, api) {
       );
     const viewKey = [context, selectedRound, section, focusedGoal].join("/");
     const standup = section === "runs" && !focusedGoal && standupPanel(round,openCard);
+    if (section === "runs" && !model.sample && model.root) {
+      void ensureSkillsLoaded(true);
+    }
+    const liveStudio = section === "runs" && !model.sample && round ? buildStudio() : null;
+    const liveSkills =
+      section === "runs" && !model.sample && skillsCache.key === skillsKey && skillsCache.data
+        ? renderCompactSkillStrip(shell, skillsCache.data, () =>
+            openHarnessStudio(shell, rpc, {
+              expectedRoot: model.root,
+              initialTab: "skills",
+              onChanged: () => refresh(),
+            }),
+          )
+        : null;
     const content = el("section", {
       id: navId+"-pane-"+section, role:"tabpanel", class:"module-content", tabindex:0,
       "data-section":section, "data-view-key":viewKey, "aria-labelledby":navId+"-"+section,
     }, (model.sample || (review && visibleGoals.length>1)) && menu,
-       flow?.content, panel,
+       flow?.content, panel, liveStudio, liveSkills,
        standup && el("details", {class:"round-box","data-round-target":"standup"},
          el("summary", {}, "站会待办明细"), standup));
     body.replaceChildren(...[

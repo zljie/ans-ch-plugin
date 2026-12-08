@@ -101,11 +101,14 @@ else:
         output = directory / f"{prefix}{sequence:04d}.zip"
 
 files = [root / "manifest.json", root / "README.md"]
-for folder in ("assets", "backend", "page", "shared"):
+for folder in ("assets", "backend", "page", "shared", "web"):
+    folder_path = root / folder
+    if not folder_path.exists():
+        continue
     files.extend(
         sorted(
             p
-            for p in (root / folder).rglob("*")
+            for p in folder_path.rglob("*")
             if p.is_file()
             and not p.is_symlink()
             and not any(part.startswith(".") for part in p.relative_to(root).parts)
@@ -150,6 +153,11 @@ try:
             manifest["page"]["entry"],
             manifest["page"]["style"],
             manifest["backend"]["entry"],
+            *(
+                [manifest["web"]["entry"], manifest["web"]["style"]]
+                if isinstance(manifest.get("web"), dict)
+                else []
+            ),
         ]
         for asset in required_assets:
             assert asset in names, asset
