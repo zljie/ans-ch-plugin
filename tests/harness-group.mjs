@@ -5,6 +5,8 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { activate } from "../backend/index.mjs";
+import { techTasks } from "../backend/round-plan.mjs";
+import { formatOriginalIntentBlock } from "../backend/rounds.mjs";
 import {
   BUILTIN_AVATARS,
   DEFAULT_ROLE_PRESETS,
@@ -1168,6 +1170,88 @@ test("Architect 1-shot self-healing auto-repair uses setJob cleanly and preserve
   } finally {
     s.cleanup();
   }
+});
+
+test("ANS V2 guardrails: reject horizontal RED wall & micro-task explosion, accept vertical playable slices, and inject original intent + UI visual gate", () => {
+  const stories = [
+    { key: "S1", goal: "GOAL-001", title: "核心渲染与探索" },
+    { key: "S2", goal: "GOAL-001", title: "战斗图鉴与成长" },
+    { key: "S3", goal: "GOAL-001", title: "十层通关与存档" },
+  ];
+  const mk = (key, story, role, depends = []) => ({
+    key,
+    story,
+    role,
+    title: `${key} 标题`,
+    work: "垂直切片交付内容",
+    method: "运行可复核校验",
+    handoff: "交接下一环节",
+    priority: "P1",
+    evidence: [`reports/test-results/${key.toLowerCase()}.md`],
+    depends,
+  });
+
+  // 1. Horizontal RED wall (>= 3 consecutive test_agent tasks upfront) MUST be rejected
+  assert.throws(
+    () =>
+      techTasks(
+        {
+          tasks: [
+            mk("T1", "S1", "developer_agent", []),
+            mk("T2", "S1", "test_agent", ["T1"]),
+            mk("T3", "S2", "test_agent", ["T1"]),
+            mk("T4", "S3", "test_agent", ["T1"]),
+            mk("T5", "S1", "developer_agent", ["T2"]),
+          ],
+        },
+        stories,
+        [],
+      ),
+    /禁止水平红测墙/,
+  );
+
+  // 2. Micro-task explosion (> 8 tasks on a 3-story Goal) MUST be rejected
+  const exploded = [mk("T1", "S1", "developer_agent", [])];
+  for (let i = 2; i <= 10; i++) {
+    exploded.push(mk(`T${i}`, `S${((i - 1) % 3) + 1}`, "developer_agent", [`T${i - 1}`]));
+  }
+  assert.throws(() => techTasks({ tasks: exploded }, stories, []), /任务拆分过碎/);
+
+  // 3. Clean ANS V2 4-task vertical playable slice plan MUST pass
+  const v2Plan = techTasks(
+    {
+      tasks: [
+        mk("T1", "S1", "developer_agent", []),
+        mk("T2", "S1", "test_agent", ["T1"]),
+        mk("T3", "S2", "developer_agent", ["T2"]),
+        mk("T4", "S3", "developer_agent", ["T3"]),
+      ],
+    },
+    stories,
+    [],
+  );
+  assert.equal(v2Plan.length, 4);
+
+  // 4. Original user intent anti-laundering & UI visual gate block
+  const uiBlock = formatOriginalIntentBlock({
+    team: {
+      packet: { request: "构建 2.5D 10 层魔塔迷宫 Canvas 浏览器游戏" },
+      triage: { signals: ["ui_flow", "business_rule"] },
+    },
+  });
+  assert.match(uiBlock, /\[ANS V2 用户原始诉求与体验防稀释锚点\]/);
+  assert.match(uiBlock, /2\.5D 10 层魔塔/);
+  assert.match(uiBlock, /\[ANS V2 前端视觉与真实浏览器门禁\]/);
+  assert.match(uiBlock, /1280×800/);
+
+  const cliBlock = formatOriginalIntentBlock({
+    team: {
+      packet: { request: "新增后端对账命令行工具，输出 JSON" },
+      triage: { signals: ["business_rule"] },
+    },
+  });
+  assert.match(cliBlock, /\[ANS V2 用户原始诉求与体验防稀释锚点\]/);
+  assert.doesNotMatch(cliBlock, /\[ANS V2 前端视觉与真实浏览器门禁\]/);
 });
 
 // If the sibling real AI-Native-Scrum repository is present, verify read-only parsing against it too!

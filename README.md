@@ -86,6 +86,12 @@ CodexHost Desktop 和 Web 共用的独立页面。每个本地 Codex Project 独
 - **经济型模型驾驭加固（Round 3）**：自动注入当前项目已确认 ADR 规则、单一入口与测试运行器契约锚点、构建授权口径与初始 `Status History` 规范行；支持对 `architect_agent` 与独立回归输出进行一次确定性自愈修复；兼容 ANS `.ai/tools/transition_task.py` 确定性状态流转与 `.ai/tools/evidence.py --phase verify` 后置/跨模块验证证据。
 - **独立轻量分诊岗位绑定（`triage` vs `director`）**：在「驾驭资产 → 角色绑定」中将轻量分诊（`triage`）与主管综合/汇总（`director`）拆分绑定；本地 Ollama 等经济小模型可专职承担分诊（自动识别并匹配如 `ans-local-triage` 角色），高风险三方案汇总仍由云端主管角色执行；清空 `triage` 绑定时自动零报错回退至 `director`。运行 `node tests/harness-group.mjs /path/to/ANS-project` 可验证分诊/主管拆绑与回退。
 
+## ANS V2：垂直可玩切片、防稀释锚点与前端视觉门禁（v2.0.0）
+
+- **垂直可玩切片强约束（消灭微任务爆炸与红绿死锁）**：在 `pmPrompt` / `architectPrompt` 与 `techTasks()` 中收敛单 Goal 为 `3–6` 个端到端垂直可玩切片（硬性拦截超过上限的碎片化拆分与「开发前连续 3+ 个 `test_agent` 水平红测墙」），配合 1-shot 自愈重试自动收敛为「`T1` 可运行基座与真实视觉入口 → `T2` 强模型高内聚可执行黑盒验收套件 → `T3..T5` 经济模型垂直切片接线至全绿」，大幅降低多会话冷启动税并根除跨任务循环依赖。
+- **用户原始诉求防稀释锚点**：在 `pm` / `architect` / `build` / `test` 全链路自动注入 `[ANS V2 用户原始诉求与体验防稀释锚点]`，防止复杂视觉与交互意图经多层转译后被降级为空壳或纯后台函数。
+- **前端视觉与真实浏览器门禁**：当需求含前端页面/Canvas/游戏/UI（`ui_flow`）时，自动注入 `[ANS V2 前端视觉与真实浏览器门禁]` 与本机 `playwright-core` 路径提示，要求在 `1280×800` 与 `1440×900` 真实无头浏览器核验渲染画面、交互接线、持久化与零 `console.error`/`pageerror`，严禁仅凭后端单元测试通过放行空壳 UI。
+
 ## 开发与整轮验证
 
 本仓库为独立 CodexHost 插件，不在源码目录内初始化业务项目。构建不需要 npm 运行依赖。使用 Node 22 或 24、python3、可读的 ANS 工具集和本机 Chrome 进行回归。

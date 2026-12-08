@@ -171,6 +171,31 @@ export function techTasks(obj, stories, cards, carried = []) {
   const uncovered = stories.filter((s) => !rows.some((t) => t.story === s.key)).map((s) => s.key);
   if (uncovered.length)
     throw Error("存在未分解的 Story：" + uncovered.join("、"));
+  // ANS V2 guardrails: prevent micro-task explosion and horizontal RED walls
+  const goalCount = Math.max(1, new Set(stories.map((s) => s.goal)).size);
+  const maxAllowed = Math.max(8 * goalCount, stories.length + 3);
+  if (rows.length > maxAllowed) {
+    throw Error(
+      `任务拆分过碎（当前 ${rows.length} 项，超出 ANS V2 垂直切片上限 ${maxAllowed} 项）：请将细碎步骤合并为 3–6 个端到端垂直可玩切片，避免冷启动开销与跨任务依赖死锁。`,
+    );
+  }
+  const lastDevIdx = rows.findLastIndex((t) => t.role === "developer_agent" || t.role === "database_agent");
+  if (rows.length >= 4 && lastDevIdx > 0) {
+    let run = 0, maxTestRun = 0;
+    for (let i = 0; i < lastDevIdx; i++) {
+      if (rows[i].role === "test_agent") {
+        run++;
+        if (run > maxTestRun) maxTestRun = run;
+      } else {
+        run = 0;
+      }
+    }
+    if (maxTestRun >= 3) {
+      throw Error(
+        `禁止水平红测墙（开发实现前存在连续 ${maxTestRun} 个 test_agent 任务）：请按 ANS V2 规范将黑盒/E2E 验收合并为 1–2 个高内聚可执行规格（Executable Spec）任务，避免冷启动税与跨任务红绿循环死锁。`,
+      );
+    }
+  }
   return rows;
 }
 

@@ -305,6 +305,45 @@ function resolveLocalAnsSourceDir(dataDir) {
   } catch { /* ignore */ }
   return "";
 }
+function detectLocalPlaywrightCore() {
+  const candidates = [
+    process.env.PLAYWRIGHT_CORE_PATH,
+    "/opt/homebrew/lib/node_modules/@codexhost/cli-darwin-arm64/app/web-modules/node_modules/playwright-core",
+    "/opt/homebrew/lib/node_modules/@codexhost/cli/node_modules/@codexhost/cli-darwin-arm64/app/web-modules/node_modules/playwright-core",
+    "/usr/local/lib/node_modules/@codexhost/cli-darwin-arm64/app/web-modules/node_modules/playwright-core",
+  ].filter(Boolean);
+  for (const c of candidates) {
+    try {
+      if (fs.existsSync(c)) return c;
+    } catch { /* ignore */ }
+  }
+  return "";
+}
+export function formatOriginalIntentBlock(round, maxChars = 1500) {
+  const rootRound = round?.[parent] || round;
+  const req = String(rootRound?.team?.packet?.request || "").trim();
+  const signals = Array.isArray(rootRound?.team?.triage?.signals) ? rootRound.team.triage.signals : [];
+  if (!req) return "";
+  const clipped = req.length > maxChars ? req.slice(0, maxChars) + "…(已截断，完整原文见迭代记录)" : req;
+  const isUiGoal =
+    signals.includes("ui_flow") ||
+    /(2\.5D|canvas|浏览器|前端|界面|页面|视觉|游戏|UI|Web|HTML|视口)/i.test(req);
+  const lines = [
+    "[ANS V2 用户原始诉求与体验防稀释锚点]",
+    "以下为用户原始需求原文，所有拆解、开发与测试必须直接对标其中每项核心体验与视觉标准，严禁在多层转译中降级或偷换概念：",
+    clipped,
+  ];
+  if (isUiGoal) {
+    const pw = detectLocalPlaywrightCore();
+    lines.push(
+      "[ANS V2 前端视觉与真实浏览器门禁]",
+      "- 禁止仅交付后台孤立函数或空白/扁平 2D 占位框；前端页面必须真实接线全部核心规则、HUD 状态、交互按钮与持久化闭环。",
+      "- 浏览器真实 E2E 须启动项目真实静态/HTTP 服务，在 1280×800 与 1440×900 视口校验非空渲染画面、真实交互状态变化与零 console.error / pageerror。" +
+        (pw ? `（本机检测到可用 playwright-core：${pw}，测试可通过 createRequire(import.meta.url)(process.env.PLAYWRIGHT_CORE_PATH || "${pw}") 启动 Headless Chrome 执行真浏览器校验。）` : ""),
+    );
+  }
+  return lines.join("\n");
+}
 function injectPromptContext(prompt, block) {
   if (!block || typeof prompt !== "string") return prompt;
   const idx = prompt.lastIndexOf("\n");
@@ -335,6 +374,19 @@ async function launch(src, r, j, journal, host, ansSourceDir = "") {
         j.requestId.slice(0, 6);
     }
     j.runtimeBound = true;
+  }
+  if (
+    ["pm", "architect", "build", "test"].includes(j.kind) &&
+    !j.originalIntentInjected &&
+    typeof j.prompt === "string"
+  ) {
+    try {
+      const intentBlock = formatOriginalIntentBlock(r, 1500);
+      if (intentBlock) {
+        j.prompt = injectPromptContext(j.prompt, intentBlock);
+        j.originalIntentInjected = true;
+      }
+    } catch { /* Non-fatal original intent injection. */ }
   }
   if (
     ["pm", "architect", "build", "test"].includes(j.kind) &&
@@ -3151,7 +3203,7 @@ export function roundService(host, extensionDir, dataDir = "") {
       ) {
         const repairHint =
           j.kind === "architect"
-            ? `[工作台自动校验纠错] 上次输出未通过契约校验：${e.message}。请仅修复对应字段后重新输出完整严格 JSON（role 仅限 developer_agent / database_agent / test_agent，story 仅限单个 Story key，depends 仅限前置 key）。`
+            ? `[工作台自动校验纠错] 上次输出未通过契约校验：${e.message}。请仅修复对应问题后重新输出完整严格 JSON（ANS V2 约束：总任务数收敛为 3–6 个端到端垂直可玩切片，严禁超过 8 项或出现连续 3 个以上 test_agent 水平红测墙；role 仅限 developer_agent / database_agent / test_agent；story 仅限单个 Story key；depends 仅限前置 key）。`
             : `[工作台自动校验纠错] 上次独立回归 JSON 未通过契约校验：${e.message}。无需重复删改代码，请基于已运行结果修正 JSON 字段（criteria 须取自本 Goal 的 STORY-XXX#AC-* 或 GOAL-XXX#GSC-*，tasks 须与本轮全部 Task 一致）并重新输出完整严格 JSON。`;
         const repairPrompt = injectPromptContext(failedJob.prompt, repairHint);
         const next = setJob(
