@@ -175,7 +175,7 @@ function createMockAnsSource(dir) {
   );
 }
 
-function makeSandbox() {
+function makeSandbox(opts = {}) {
   const temp = fs.realpathSync(
     fs.mkdtempSync(path.join(os.tmpdir(), "ans-harness-")),
   );
@@ -249,6 +249,17 @@ function makeSandbox() {
     },
     async result(_project, id) {
       const job = threads.get(id);
+      if (typeof opts.onResult === "function") {
+        const custom = opts.onResult(job);
+        if (custom) {
+          return {
+            threadId: id,
+            harnessId: job.harness || "codex",
+            status: "completed",
+            result: { availability: "available", text: JSON.stringify(custom) },
+          };
+        }
+      }
       if (job.kind === "triage") {
         const line = job.prompt.split("\n").findLast((s) => s.startsWith("{"));
         const { packet } = JSON.parse(line);
@@ -1055,6 +1066,105 @@ test("Split triage vs director bindings: triage uses local decision role while s
     }
     const fallbackTriage = s.startedJobs.slice(beforeFallback).find((j) => j.kind === "triage");
     assert.equal(fallbackTriage.hostRole, "ans-director", "unbound triage falls back to director");
+  } finally {
+    s.cleanup();
+  }
+});
+
+test("Architect 1-shot self-healing auto-repair uses setJob cleanly and preserves role bindings", async () => {
+  let archCalls = 0;
+  const s = makeSandbox({
+    onResult: (job) => {
+      if (job.kind === "architect") {
+        archCalls++;
+        if (archCalls === 1) {
+          // Deliberately emit an invalid forward dependency to trigger 1-shot auto-repair in finish()
+          return {
+            tasks: [
+              {
+                key: "T1",
+                story: "S1",
+                role: "developer_agent",
+                title: "首个任务引用不存在前置",
+                work: "触发契约自愈",
+                method: "验证 setJob 自愈不报 ReferenceError",
+                priority: "P1",
+                handoff: "交测试验证",
+                evidence: ["raw/attachments/t1.txt"],
+                depends: ["T99-placeholder"],
+              },
+            ],
+          };
+        }
+        return {
+          tasks: [
+            {
+              key: "T1",
+              story: "S1",
+              role: "developer_agent",
+              title: "自愈修复后的首个任务",
+              work: "交付有效垂直切片",
+              method: "运行自动化测试验证",
+              priority: "P1",
+              handoff: "交测试验证",
+              evidence: ["raw/attachments/t1.txt"],
+              depends: [],
+            },
+          ],
+        };
+      }
+      return null;
+    },
+  });
+  try {
+    await s.rpc("harnessSaveBindings", {
+      expectedRoot: s.root,
+      director: { hostRole: "ans-director" },
+      roleBindings: {
+        product_agent: { hostRole: "ans-product" },
+        architect_agent: { hostRole: "ans-architect", model: "gpt-6.2-sol", thinking: "high" },
+        developer_agent: { hostRole: "ans-developer" },
+      },
+    });
+    await s.rpc("roundAction", { expectedRoot: s.root, number: 1, op: "open" });
+    await s.rpc("roundAction", { expectedRoot: s.root, number: 1, op: "chat" });
+    await s.rpc("roundAction", {
+      expectedRoot: s.root,
+      number: 1,
+      op: "teamRequest",
+      text: "需要新增业务规则与接口",
+      token: "auto-repair-1",
+      dispatchMode: "manual",
+      roles: ["product_agent"],
+    });
+    for (let i = 0; i < 15; i++) {
+      const b = await s.rpc("read", { number: 1 });
+      if (b.round?.team?.phase === "choice") break;
+      await s.rpc("roundTick", { expectedRoot: s.root, number: 1 });
+    }
+    const choiceBoard = await s.rpc("read", { number: 1 });
+    await s.rpc("roundAction", {
+      expectedRoot: s.root,
+      number: 1,
+      op: "teamPick",
+      option: "B",
+      hash: choiceBoard.round.team.hash,
+      owner: "自愈测试负责人",
+    });
+    for (let i = 0; i < 20; i++) {
+      const b = await s.rpc("read", { number: 1 });
+      if (b.round?.lanes?.[0]?.phase === "plan") break;
+      await s.rpc("roundTick", { expectedRoot: s.root, number: 1 });
+    }
+    const finalBoard = await s.rpc("read", { number: 1 });
+    assert.equal(finalBoard.round.lanes[0].phase, "plan", "auto-repair recovered cleanly to plan phase");
+    assert.equal(archCalls, 2, "architect ran once with invalid depends and once via 1-shot auto-repair");
+    const archJobs = s.startedJobs.filter((j) => j.kind === "architect");
+    assert.equal(archJobs.length, 2);
+    assert.equal(archJobs[1].hostRole, "ans-architect", "repaired architect preserves hostRole");
+    assert.equal(archJobs[1].model, "gpt-6.2-sol", "repaired architect preserves model");
+    assert.equal(archJobs[1].thinking, "high", "repaired architect preserves thinking");
+    assert.match(archJobs[1].prompt, /\[工作台自动校验纠错\]/);
   } finally {
     s.cleanup();
   }

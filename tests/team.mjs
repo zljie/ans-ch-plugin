@@ -343,6 +343,18 @@ async function checkTeam(harness) {
     const invalid = structuredClone(initial.result);
     invalid.options[0].roles = ["missing-role"];
     assert.throws(() => choices(JSON.stringify(invalid), roles));
+    // Known skipped ANS role cited alongside participating roles is normalized instead of failing synthesis
+    const subset = ["product_agent", "architect_agent"];
+    const extraKnown = structuredClone(initial.result);
+    extraKnown.options[0].roles = ["product_agent", "ops_agent", "director"];
+    extraKnown.options[1].roles = ["architect_agent"];
+    extraKnown.options[2].roles = ["product_agent", "architect_agent"];
+    const normalized = choices(JSON.stringify(extraKnown), subset);
+    assert.deepEqual(normalized.options[0].roles, ["product_agent"]);
+    // Zero overlap with participating roles must still be rejected
+    const noOverlap = structuredClone(extraKnown);
+    noOverlap.options[0].roles = ["ops_agent"];
+    assert.throws(() => choices(JSON.stringify(noOverlap), subset));
     await assert.rejects(
       f.act("teamPick", { option: "X", hash: initial.hash }),
     );

@@ -196,11 +196,12 @@ export function brief(role, packet) {
 }
 
 export function synthesis(packet, reports) {
-  return rules + (packet.approvedContract ? "\n" + contractRule : "") + "\n你是团队导演。结合所有岗位的真实意见，为当前诉求给出三个实质不同、可实施的交付方向，分别明确对应「保守（conservative，最小改动/风险最低）」「均衡（balanced，范围与成本平衡）」「积极（aggressive，完整一步到位/扩展性更强）」三种策略立场。保留已经确认的条件，说明方案的成本和可验证行为，标注相关岗位，并为每个方案附 1–2 个帮助用户拍板确认目标边界的简短问答。"
+  const activeRoles = (Array.isArray(reports) ? reports : []).map((r) => r?.role).filter(Boolean);
+  return rules + (packet.approvedContract ? "\n" + contractRule : "") + "\n你是团队导演。结合所有岗位的真实意见，为当前诉求给出三个实质不同、可实施的交付方向，分别明确对应「保守（conservative，最小改动/风险最低）」「均衡（balanced，范围与成本平衡）」「积极（aggressive，完整一步到位/扩展性更强）」三种策略立场。保留已经确认的条件，说明方案的成本和可验证行为，标注相关岗位（每个方案的 roles 须从本次实际参会岗位 [" + activeRoles.join(", ") + "] 中选取，勿填入本轮被分诊跳过的岗位），并为每个方案附 1–2 个帮助用户拍板确认目标边界的简短问答。"
     + "若用户自定义交付方向，应在三个选项中明确列出其方向。若与已确认约束冲突，说明冲突和最接近的可行调整。若基于某个方案补充，保留其适用要求，标明哪些变化来自用户。避免虚构完成状态或数据。历史待办仅作背景，禁止把其他诉求并入这个 Goal。"
     + "Goal 和方案各字段用一行简短文字，最好各 80 字内。goal.scope/success 写共同的范围和验收，方案只写各自增加的部分，不重复原有条款；结合后每个字段须在 600 字以内。返回 "
     + '{"goal":{"title":"名称","outcome":"交付目的","scope":"共同范围","constraints":"保护约束","success":"共同验收"},'
-    + '"options":[{"id":"A","stance":"conservative","title":"名称","outcome":"交付效果","scope":"方案范围","tradeoff":"代价或适用条件","verify":"验收实例","questions":["待用户确认的关键问题"],"roles":["product_agent"]}],'
+    + '"options":[{"id":"A","stance":"conservative","title":"名称","outcome":"交付效果","scope":"方案范围","tradeoff":"代价或适用条件","verify":"验收实例","questions":["待用户确认的关键问题"],"roles":["' + (activeRoles[0] || "product_agent") + '"]}],'
     + '"recommended":"B","reason":"推荐理由","revisionNote":"如何回应本次输入"}。options 恰好三项，stance 依次为 conservative / balanced / aggressive。\n'
     + JSON.stringify({ packet, reports });
 }
@@ -249,8 +250,11 @@ export function choices(raw, roles, packet) {
     const candidate = {};
     for (const key of ["id", "title", "outcome", "scope", "tradeoff", "verify"])
       candidate[key] = oneLine(option[key], key);
-    if (!/^[A-Z0-9_-]{1,24}$/.test(candidate.id) || !Array.isArray(option.roles) || !option.roles.length ||
-      option.roles.some(role => !roles.includes(role))) throw Error("方案编号或岗位来源无效。");
+    const knownRole = (role) => roles.includes(role) || role === "director" || Object.hasOwn(teamRoles, role);
+    const rawRoles = Array.isArray(option.roles) ? option.roles.map((r) => String(r || "").trim()).filter(Boolean) : [];
+    const validRoles = [...new Set(rawRoles.filter((role) => roles.includes(role)))];
+    if (!/^[A-Z0-9_-]{1,24}$/.test(candidate.id) || !rawRoles.length ||
+      rawRoles.some((role) => !knownRole(role)) || !validRoles.length) throw Error("方案编号或岗位来源无效。");
     const rawStance = typeof option.stance === "string" ? option.stance.trim().toLowerCase() : "";
     if (["conservative", "balanced", "aggressive"].includes(rawStance)) candidate.stance = rawStance;
     if (Array.isArray(option.questions)) {
@@ -258,7 +262,7 @@ export function choices(raw, roles, packet) {
       if (qs.length) candidate.questions = qs;
     }
     if (packet) selectedGoal(packet, result, candidate, packet.goalKey);
-    result.options.push({ ...candidate, roles: [...new Set(option.roles)] });
+    result.options.push({ ...candidate, roles: validRoles });
   }
   for (const key of ["id", "title", "outcome", "scope"]) {
     const values = result.options.map(opt => opt[key].normalize("NFKC").toLowerCase().replace(/[\s\p{P}]/gu, ""));

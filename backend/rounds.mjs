@@ -3154,7 +3154,7 @@ export function roundService(host, extensionDir, dataDir = "") {
             ? `[工作台自动校验纠错] 上次输出未通过契约校验：${e.message}。请仅修复对应字段后重新输出完整严格 JSON（role 仅限 developer_agent / database_agent / test_agent，story 仅限单个 Story key，depends 仅限前置 key）。`
             : `[工作台自动校验纠错] 上次独立回归 JSON 未通过契约校验：${e.message}。无需重复删改代码，请基于已运行结果修正 JSON 字段（criteria 须取自本 Goal 的 STORY-XXX#AC-* 或 GOAL-XXX#GSC-*，tasks 须与本轮全部 Task 一致）并重新输出完整严格 JSON。`;
         const repairPrompt = injectPromptContext(failedJob.prompt, repairHint);
-        const next = actionJob(
+        const next = setJob(
           saved,
           failedJob.kind,
           failedJob.title,
