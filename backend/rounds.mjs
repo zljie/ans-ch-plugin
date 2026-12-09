@@ -321,12 +321,41 @@ function detectLocalPlaywrightCore() {
 }
 const THINKING_RANK = { "": 0, none: 0, minimal: 1, low: 2, medium: 3, high: 4, xhigh: 5, max: 6 };
 const WARM_REUSE_MAX_DEPTH = 3; // Up to 4 sequential slices on 1 warm thread (depth 0..3)
+export const WARM_REUSE_MAX_PRIOR_TOKENS = 2_000_000; // V2.2 circuit breaker against quadratic KV snowballing
+export const ESCALATION_STRIKE_THRESHOLD = 2; // V2.2 auto-escalate after 2 consecutive execution failures
 
 function thinkingRank(value) {
   return THINKING_RANK[String(value || "").trim().toLowerCase()] ?? 0;
 }
 function hasConfiguredBinding(b) {
   return !!(b && (b.hostRole || b.harness || b.model || b.thinking));
+}
+function isHigherTierBinding(candidateBinding, currentBinding, hostRoles) {
+  if (!hasConfiguredBinding(candidateBinding)) return false;
+  const profileOf = (b) => {
+    const meta = b?.hostRole ? hostRoles.find((h) => h.slug === b.hostRole) : null;
+    return {
+      harness: b?.harness || meta?.harnessId || "codex",
+      model: b?.model || meta?.model || "",
+      thinking: b?.thinking || meta?.thinkingOptionId || "",
+    };
+  };
+  const curProf = profileOf(currentBinding);
+  const candProf = profileOf(candidateBinding);
+  if (
+    curProf.harness === candProf.harness &&
+    curProf.model === candProf.model &&
+    curProf.thinking === candProf.thinking
+  ) {
+    return false;
+  }
+  const candRank = thinkingRank(candProf.thinking);
+  const curRank = thinkingRank(curProf.thinking);
+  return (
+    (candProf.model && curProf.model && candProf.model !== curProf.model && candRank >= curRank) ||
+    (candProf.model === curProf.model && candRank > curRank) ||
+    (!curProf.model && !!candProf.model)
+  );
 }
 export function isUiGoalRound(round) {
   const rootRound = round?.[parent] || round;
@@ -365,34 +394,8 @@ export function resolveBuildRuntimeBinding(src, r, j, roleId, hostRolesOverride 
     return { binding: baseBinding, routedFromRole: "", routeReason: "" };
   }
   const archBinding = resolveRoleBinding(src, "architect_agent");
-  if (!hasConfiguredBinding(archBinding)) {
-    return { binding: baseBinding, routedFromRole: "", routeReason: "" };
-  }
   const hostRoles = Array.isArray(hostRolesOverride) ? hostRolesOverride : listHostRoles();
-  const profileOf = (b) => {
-    const meta = b?.hostRole ? hostRoles.find((h) => h.slug === b.hostRole) : null;
-    return {
-      harness: b?.harness || meta?.harnessId || "codex",
-      model: b?.model || meta?.model || "",
-      thinking: b?.thinking || meta?.thinkingOptionId || "",
-    };
-  };
-  const devProf = profileOf(baseBinding);
-  const archProf = profileOf(archBinding);
-  const sameTier =
-    devProf.harness === archProf.harness &&
-    devProf.model === archProf.model &&
-    devProf.thinking === archProf.thinking;
-  if (sameTier) {
-    return { binding: baseBinding, routedFromRole: "", routeReason: "" };
-  }
-  const archRank = thinkingRank(archProf.thinking);
-  const devRank = thinkingRank(devProf.thinking);
-  const shouldEscalate =
-    (archProf.model && devProf.model && archProf.model !== devProf.model && archRank >= devRank) ||
-    (archProf.model === devProf.model && archRank > devRank) ||
-    (!devProf.model && !!archProf.model);
-  if (!shouldEscalate) {
+  if (!isHigherTierBinding(archBinding, baseBinding, hostRoles)) {
     return { binding: baseBinding, routedFromRole: "", routeReason: "" };
   }
   return {
@@ -401,10 +404,59 @@ export function resolveBuildRuntimeBinding(src, r, j, roleId, hostRolesOverride 
     routeReason: "ui_visual_foundation",
   };
 }
-export function findWarmBuildCandidate(r, j) {
-  if (!r || !j || j.kind !== "build" || j.worktree) return null;
-  if (!["developer_agent", "database_agent"].includes(j.role)) return null;
+export function resolveEscalatedRetryBinding(src, r, failedJob, hostRolesOverride = null) {
+  if (
+    !r ||
+    !failedJob ||
+    failedJob.kind !== "build" ||
+    !failedJob.task ||
+    !["developer_agent", "database_agent"].includes(failedJob.role) ||
+    failedJob.routedFromRole
+  ) {
+    return { escalate: false, priorStrikes: 0 };
+  }
+  const priorStrikes = Object.values(r.jobs || {}).filter(
+    (x) =>
+      x &&
+      x.kind === "build" &&
+      x.task === failedJob.task &&
+      x.status === "error" &&
+      !x.routedFromRole &&
+      (x.hostRole || "") === (failedJob.hostRole || "") &&
+      (x.model || "") === (failedJob.model || "") &&
+      (x.thinking || "") === (failedJob.thinking || ""),
+  ).length;
+  if (priorStrikes < ESCALATION_STRIKE_THRESHOLD) {
+    return { escalate: false, priorStrikes };
+  }
+  const currentBinding = {
+    hostRole: failedJob.hostRole || "",
+    harness: failedJob.harness || "",
+    model: failedJob.model || "",
+    thinking: failedJob.thinking || "",
+  };
+  const hostRoles = Array.isArray(hostRolesOverride) ? hostRolesOverride : listHostRoles();
+  for (const targetRole of ["architect_agent", "director"]) {
+    const cand = resolveRoleBinding(src, targetRole);
+    if (isHigherTierBinding(cand, currentBinding, hostRoles)) {
+      return {
+        escalate: true,
+        binding: cand,
+        routedFromRole: targetRole,
+        routeReason: "two_strike_escalation",
+        priorStrikes,
+      };
+    }
+  }
+  return { escalate: false, priorStrikes };
+}
+export function evaluateWarmBuildCandidate(r, j, maxPriorTokens = WARM_REUSE_MAX_PRIOR_TOKENS) {
+  if (!r || !j || j.kind !== "build" || j.worktree)
+    return { candidate: null, skippedReason: "", skippedTask: "", skippedTokens: 0 };
+  if (!["developer_agent", "database_agent"].includes(j.role))
+    return { candidate: null, skippedReason: "", skippedTask: "", skippedTokens: 0 };
   const all = Object.values(r.jobs || {});
+  const rootRound = r?.[parent] || r;
   const busyThreads = new Set(
     all
       .filter((x) => x && x.key !== j.key && x.thread && (x.status === "running" || x.dispatching))
@@ -420,6 +472,7 @@ export function findWarmBuildCandidate(r, j) {
     if (!prev || xStamp >= pStamp) latestByThread.set(x.thread, x);
   }
   const candidates = [];
+  let overBudget = null;
   for (const latest of latestByThread.values()) {
     if (latest.kind !== "build" || latest.status !== "done" || latest.worktree) continue;
     if (busyThreads.has(latest.thread)) continue;
@@ -429,12 +482,41 @@ export function findWarmBuildCandidate(r, j) {
     if ((latest.harness || "") !== (j.harness || "")) continue;
     if ((latest.model || "") !== (j.model || "")) continue;
     if ((latest.thinking || "") !== (j.thinking || "")) continue;
+    const measured = rootRound?.measuredUsage?.[latest.thread]?.totalTokens;
+    const jobTok = latest.usage?.totalTokens;
+    const priorTokens = Math.max(
+      Number.isFinite(measured) ? measured : 0,
+      Number.isFinite(jobTok) ? jobTok : 0,
+    );
+    if (Number.isFinite(maxPriorTokens) && maxPriorTokens > 0 && priorTokens >= maxPriorTokens) {
+      if (
+        !overBudget ||
+        String(latest.finished || "").localeCompare(String(overBudget.latest.finished || "")) > 0
+      ) {
+        overBudget = { latest, priorTokens };
+      }
+      continue;
+    }
     candidates.push(latest);
   }
   candidates.sort((a, b) =>
     String(b.finished || b.created || "").localeCompare(String(a.finished || a.created || "")),
   );
-  return candidates[0] || null;
+  if (candidates[0]) {
+    return { candidate: candidates[0], skippedReason: "", skippedTask: "", skippedTokens: 0 };
+  }
+  if (overBudget) {
+    return {
+      candidate: null,
+      skippedReason: "prior_tokens_exceeded",
+      skippedTask: overBudget.latest.task || "",
+      skippedTokens: overBudget.priorTokens,
+    };
+  }
+  return { candidate: null, skippedReason: "", skippedTask: "", skippedTokens: 0 };
+}
+export function findWarmBuildCandidate(r, j, maxPriorTokens = WARM_REUSE_MAX_PRIOR_TOKENS) {
+  return evaluateWarmBuildCandidate(r, j, maxPriorTokens).candidate;
 }
 export function formatOriginalIntentBlock(round, maxChars = 1500) {
   const rootRound = round?.[parent] || round;
@@ -602,8 +684,11 @@ async function launch(src, r, j, journal, host, ansSourceDir = "") {
       }
     } catch { /* Non-fatal recall failure must never block job dispatch. */ }
   }
-  const warmPrev =
-    typeof host.continue === "function" ? findWarmBuildCandidate(r, j) : null;
+  const warmEval =
+    typeof host.continue === "function"
+      ? evaluateWarmBuildCandidate(r, j)
+      : { candidate: null, skippedReason: "", skippedTask: "", skippedTokens: 0 };
+  const warmPrev = warmEval.candidate;
   if (warmPrev && !j.warmContextInjected && typeof j.prompt === "string") {
     j.prompt = injectPromptContext(
       j.prompt,
@@ -611,6 +696,22 @@ async function launch(src, r, j, journal, host, ansSourceDir = "") {
         "[ANS V2.1 热会话接续]",
         `你已在当前会话中完成前置切片 ${warmPrev.task || "前序任务"}，仓库目录结构、已写源码与契约背景均保留在上下文中。`,
         `请勿从头全量重读未变更的历史文件；仅增量读取本任务（${j.task || "当前任务"}）要求及上游新增变更（如测试角色刚落盘的黑盒验收套件），直接接续编码、运行真实测试并按要求留存证据与推进任务状态。`,
+      ].join("\n"),
+    );
+    j.warmContextInjected = true;
+  } else if (
+    warmEval.skippedReason === "prior_tokens_exceeded" &&
+    !j.warmContextInjected &&
+    typeof j.prompt === "string"
+  ) {
+    j.warmReuseSkippedReason = warmEval.skippedReason;
+    j.warmReuseSkippedTokens = warmEval.skippedTokens;
+    j.prompt = injectPromptContext(
+      j.prompt,
+      [
+        "[ANS V2.2 热会话阈值换新]",
+        `前置切片 ${warmEval.skippedTask || "前序任务"} 已交付但累计上下文达 ${warmEval.skippedTokens.toLocaleString("en-US")} tokens（超过 2,000,000 阈值），工作台已自动切换全新精简会话以避免多轮上下文雪球膨胀。`,
+        `请仅读取本任务（${j.task || "当前任务"}）直接相关的源码与验收测试，快速增量实现并跑通验证。`,
       ].join("\n"),
     );
     j.warmContextInjected = true;
@@ -1036,7 +1137,8 @@ function publicRound(src, r, v, child = false, shared = joined(r), at = Date.par
         ...(effectiveHostRole ? {hostRole:effectiveHostRole} : {}),
         ...(effectiveWorktree ? {worktree:effectiveWorktree} : {}),
         ...(job.reusedThread ? {reusedThread:true, reusedFromTask:job.reusedFromTask || ""} : {}),
-        ...(job.routedFromRole ? {routedFromRole:job.routedFromRole, routeReason:job.routeReason || ""} : {}),
+        ...(job.warmReuseSkippedReason ? {warmReuseSkippedReason:job.warmReuseSkippedReason, warmReuseSkippedTokens:job.warmReuseSkippedTokens || 0} : {}),
+        ...(job.routedFromRole ? {routedFromRole:job.routedFromRole, routeReason:job.routeReason || "", ...(job.escalatedAfterStrikes ? {escalatedAfterStrikes:job.escalatedAfterStrikes} : {})} : {}),
         ...(job.error !== undefined ? {error:job.error} : {}),
         ...(job.summary !== undefined ? {summary:job.summary} : {}),
         ...(job.evidence !== undefined ? {evidence:job.evidence} : {}),
@@ -2982,22 +3084,45 @@ export function roundService(host, extensionDir, dataDir = "") {
               : j.kind === "build"
                 ? '\n[构建交付补充] 请务必读取 [ANS 已锁定决策边界] 与 wiki/decisions/INDEX.md 直接采用 Owner 已确认规则；若本任务是无上游测试的前置契约/接口定义任务，请将真实契约与核验摘要写入 required_evidence 指定路径并返回 {"outcome":"delivered"}，不要因下游 test_agent 尚未执行而自锁为 blocked。'
                 : "";
+        const esc =
+          j.kind === "build" ? resolveEscalatedRetryBinding(src, r, j) : { escalate: false, priorStrikes: 0 };
+        const escalationHint = esc.escalate
+          ? `\n[ANS V2.2 两败自动升档破局（2-Strike Escalation）]\n前置经济档位模型已在本任务连续失败 ${esc.priorStrikes} 次（最近失败原因：${j.error}）。\n工作台已自动将本次重试升档至高阶绑定（${esc.routedFromRole}）执行：请直接定位源码与真实测试（含无头浏览器 E2E）的根本缺陷，不要重复盲试，一次修复、留存当前绑定证据并推进任务状态后返回 {"outcome":"delivered"}。`
+          : "";
+        const dedupArchHint = archHint && !j.prompt.includes(archHint.trim()) ? archHint : "";
+        const nextPrompt = esc.escalate
+          ? injectPromptContext(j.prompt, escalationHint.trim())
+          : j.prompt + "\n上次失败原因：" + j.error + dedupArchHint;
         const next = actionJob(
           r,
           j.kind,
           j.title,
-          j.prompt + "\n上次失败原因：" + j.error + archHint,
+          nextPrompt,
           j.task,
           j.thread || j.parent,
         );
         if (j.role) next.role = j.role;
-        if (j.hostRole) next.hostRole = j.hostRole;
-        if (j.harness) next.harness = j.harness;
-        if (j.model) next.model = j.model;
-        if (j.thinking) next.thinking = j.thinking;
+        if (esc.escalate) {
+          if (esc.binding.hostRole) next.hostRole = esc.binding.hostRole;
+          if (esc.binding.harness) next.harness = esc.binding.harness;
+          if (esc.binding.model) next.model = esc.binding.model;
+          if (esc.binding.thinking) next.thinking = esc.binding.thinking;
+          next.routedFromRole = esc.routedFromRole;
+          next.routeReason = esc.routeReason;
+          next.escalatedAfterStrikes = esc.priorStrikes;
+          next.runtimeBound = true;
+        } else {
+          if (j.hostRole) next.hostRole = j.hostRole;
+          if (j.harness) next.harness = j.harness;
+          if (j.model) next.model = j.model;
+          if (j.thinking) next.thinking = j.thinking;
+          if (j.runtimeBound) next.runtimeBound = j.runtimeBound;
+        }
         if (j.worktree) next.worktree = j.worktree;
-        if (j.runtimeBound) next.runtimeBound = j.runtimeBound;
         if (j.decisionContextInjected) next.decisionContextInjected = true;
+        if (j.originalIntentInjected) next.originalIntentInjected = true;
+        if (j.contractAnchorInjected) next.contractAnchorInjected = true;
+        if (j.buildAuthContextInjected) next.buildAuthContextInjected = true;
         if (j.key === r.current) r.current = next.key;
         else r.work[j.task] = next.key;
       }

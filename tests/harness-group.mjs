@@ -10,7 +10,11 @@ import { techTasks } from "../backend/round-plan.mjs";
 import {
   formatOriginalIntentBlock,
   resolveBuildRuntimeBinding,
+  resolveEscalatedRetryBinding,
   findWarmBuildCandidate,
+  evaluateWarmBuildCandidate,
+  WARM_REUSE_MAX_PRIOR_TOKENS,
+  ESCALATION_STRIKE_THRESHOLD,
 } from "../backend/rounds.mjs";
 import { canonicalDecisionText, disk, hash, projectView } from "../backend/project.mjs";
 import { computeIterationMetrics, retrofillDecisionOutcomes } from "../backend/evolution.mjs";
@@ -1885,6 +1889,314 @@ test("ANS V2.1 end-to-end: rounds.mjs escalates UI T1 to architect tier, reuses 
       assert.notEqual(byTask["TASK-005"].thread, byTask["TASK-004"].thread);
       assert.equal(byTask["TASK-005"].reusedThread, undefined);
       assert.equal(byTask["TASK-005"].status, "done");
+    } finally {
+      stop2();
+    }
+  } finally {
+    s.cleanup();
+  }
+});
+
+test("ANS V2.2: warm-thread prior-token circuit breaker (<2M) and hybrid 2-strike auto-escalation", async () => {
+  assert.equal(WARM_REUSE_MAX_PRIOR_TOKENS, 2_000_000);
+  assert.equal(ESCALATION_STRIKE_THRESHOLD, 2);
+
+  const s = makeSandbox();
+  try {
+    const srcDisk = disk(s.root);
+    const rolesDir = path.join(s.codexDataDir, "roles");
+    fs.mkdirSync(rolesDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(rolesDir, "v22-arch-high.md"),
+      "---\nname: V22 Arch\nharnessId: codex\nmodel: gpt-6.2-sol\nthinkingOptionId: high\n---\nArch\n",
+    );
+    fs.writeFileSync(
+      path.join(rolesDir, "v22-dev-low.md"),
+      "---\nname: V22 Dev\nharnessId: codex\nmodel: gpt-5.6-luna\nthinkingOptionId: low\n---\nDev\n",
+    );
+    fs.writeFileSync(
+      path.join(rolesDir, "v22-test-high.md"),
+      "---\nname: V22 Test\nharnessId: codex\nmodel: gpt-6.2-sol\nthinkingOptionId: high\n---\nTest\n",
+    );
+
+    // 1. Unit checks for evaluateWarmBuildCandidate prior-token threshold
+    const heavyLane = {
+      jobs: {
+        j3: {
+          key: "j3", kind: "build", task: "TASK-003", role: "developer_agent",
+          hostRole: "v22-dev-low", status: "done", thread: "thr-heavy",
+          finished: "2026-12-08T01:00:00Z", reuseDepth: 0, usage: { totalTokens: 3_650_000 },
+        },
+      },
+    };
+    const overEval = evaluateWarmBuildCandidate(heavyLane, {
+      key: "j4", kind: "build", task: "TASK-004", role: "developer_agent", hostRole: "v22-dev-low",
+    });
+    assert.equal(overEval.candidate, null, "Heavy prior thread (>=2M) must not be reused");
+    assert.equal(overEval.skippedReason, "prior_tokens_exceeded");
+    assert.equal(overEval.skippedTask, "TASK-003");
+    assert.equal(overEval.skippedTokens, 3_650_000);
+
+    const leanLane = {
+      jobs: {
+        j3: {
+          key: "j3", kind: "build", task: "TASK-003", role: "developer_agent",
+          hostRole: "v22-dev-low", status: "done", thread: "thr-lean",
+          finished: "2026-12-08T01:00:00Z", reuseDepth: 0, usage: { totalTokens: 1_200_000 },
+        },
+      },
+    };
+    const leanEval = evaluateWarmBuildCandidate(leanLane, {
+      key: "j4", kind: "build", task: "TASK-004", role: "developer_agent", hostRole: "v22-dev-low",
+    });
+    assert.equal(leanEval.candidate?.thread, "thr-lean", "Lean prior thread (<2M) must be reused");
+    assert.equal(leanEval.skippedReason, "");
+
+    // 2. Unit checks for resolveEscalatedRetryBinding (1 strike vs 2 strikes vs dispatch-error vs same-tier)
+    fs.mkdirSync(path.join(s.root, ".ai"), { recursive: true });
+    fs.writeFileSync(
+      path.join(s.root, ".ai/runtime-bindings.json"),
+      JSON.stringify({
+        roleBindings: {
+          architect_agent: { hostRole: "v22-arch-high" },
+          developer_agent: { hostRole: "v22-dev-low" },
+        },
+      }),
+    );
+    const hostRolesMock = [
+      { slug: "v22-arch-high", harnessId: "codex", model: "gpt-6.2-sol", thinkingOptionId: "high" },
+      { slug: "v22-dev-low", harnessId: "codex", model: "gpt-5.6-luna", thinkingOptionId: "low" },
+    ];
+    const fail1 = {
+      key: "f1", kind: "build", task: "TASK-003", role: "developer_agent",
+      hostRole: "v22-dev-low", status: "error",
+    };
+    const dispErr = {
+      key: "d1", kind: "build", task: "TASK-003", role: "developer_agent",
+      hostRole: "v22-dev-low", status: "dispatch-error",
+    };
+    const strike1 = resolveEscalatedRetryBinding(srcDisk, { jobs: { f1: fail1, d1: dispErr } }, fail1, hostRolesMock);
+    assert.equal(strike1.escalate, false, "1 execution error + 1 dispatch-error must not escalate yet");
+    assert.equal(strike1.priorStrikes, 1);
+
+    const fail2 = {
+      key: "f2", kind: "build", task: "TASK-003", role: "developer_agent",
+      hostRole: "v22-dev-low", status: "error",
+    };
+    const strike2 = resolveEscalatedRetryBinding(srcDisk, { jobs: { f1: fail1, f2: fail2 } }, fail2, hostRolesMock);
+    assert.equal(strike2.escalate, true, "2 consecutive execution errors on eco tier must auto-escalate");
+    assert.equal(strike2.routedFromRole, "architect_agent");
+    assert.equal(strike2.routeReason, "two_strike_escalation");
+    assert.equal(strike2.binding.hostRole, "v22-arch-high");
+    assert.equal(strike2.priorStrikes, 2);
+
+    // 3. End-to-end rounds.mjs flow: T3 fails 2x on eco -> attempt 3 escalates to arch;
+    //    T4 finishes heavy (2.6M) -> T5 rolls over to fresh thread (0.6M) -> T6 reuses T5's warm thread!
+    fs.mkdirSync(path.join(s.root, "reports/test-results"), { recursive: true });
+    for (const f of ["t1.md", "t2.md", "t3.md", "t4.md", "t5.md", "t6.md"]) {
+      fs.writeFileSync(path.join(s.root, "reports/test-results", f), "ok\n");
+    }
+    const starts = [];
+    const continues = [];
+    const tState = new Map();
+    let seq = 0;
+    let t3Attempts = 0;
+
+    const host22 = {
+      async start(_root, job) {
+        seq++;
+        const id = "thr-v22-" + seq;
+        const turnId = "turn-" + seq + "-1";
+        starts.push({ id, kind: job.kind, task: job.task, hostRole: job.hostRole, prompt: job.prompt });
+        let output;
+        let tokens = 400_000;
+        if (job.kind === "adviser") {
+          output = { finding: "OK", advice: "垂直切片", check: "通过" };
+        } else if (job.kind === "synthesis") {
+          output = {
+            goal: { title: "CLI 规则引擎", outcome: "核心引擎", scope: "核心模块", constraints: "零依赖", success: "单测全绿" },
+            options: [
+              { id: "A", title: "最小", outcome: "最小", scope: "A", tradeoff: "少", verify: "过", roles: ["product_agent"] },
+              { id: "B", title: "均衡", outcome: "均衡", scope: "B", tradeoff: "稳", verify: "过", roles: ["product_agent"] },
+              { id: "C", title: "完整", outcome: "完整", scope: "C", tradeoff: "重", verify: "过", roles: ["product_agent"] },
+            ],
+            recommended: "B", reason: "均衡", revisionNote: "V2.2",
+          };
+        } else if (job.kind === "pm") {
+          const [g] = JSON.parse(job.prompt.split("\n").findLast((x) => x.startsWith("[{")));
+          output = {
+            stories: [
+              { key: "S1", goal: g.id, title: "核心与测试", area: "Core", ac: "核心", positive: "过", negative: "拒", surface: "CLI" },
+              { key: "S2", goal: g.id, title: "扩展模块", area: "Core", ac: "扩展", positive: "过", negative: "拒", surface: "CLI" },
+            ],
+          };
+        } else if (job.kind === "architect") {
+          output = {
+            tasks: [
+              { key: "T1", story: "S1", role: "developer_agent", title: "基座", work: "基座", method: "测试", handoff: "交测", priority: "P1", evidence: ["reports/test-results/t1.md"], depends: [] },
+              { key: "T2", story: "S1", role: "test_agent", title: "黑盒规格", work: "测试", method: "测试", handoff: "交开", priority: "P1", evidence: ["reports/test-results/t2.md"], depends: ["T1"] },
+              { key: "T3", story: "S2", role: "developer_agent", title: "难啃切片", work: "实现", method: "测试", handoff: "交下", priority: "P1", evidence: ["reports/test-results/t3.md"], depends: ["T2"] },
+              { key: "T4", story: "S2", role: "developer_agent", title: "重调试切片", work: "实现", method: "测试", handoff: "交下", priority: "P1", evidence: ["reports/test-results/t4.md"], depends: ["T3"] },
+              { key: "T5", story: "S2", role: "developer_agent", title: "轻量切片", work: "实现", method: "测试", handoff: "交下", priority: "P1", evidence: ["reports/test-results/t5.md"], depends: ["T4"] },
+              { key: "T6", story: "S2", role: "developer_agent", title: "收尾切片", work: "实现", method: "测试", handoff: "交回", priority: "P1", evidence: ["reports/test-results/t6.md"], depends: ["T5"] },
+            ],
+          };
+        } else if (job.kind === "build") {
+          if (job.task === "TASK-001") {
+            tokens = 2_500_000; // Heavy T1 so T3 starts fresh
+            output = { outcome: "delivered", summary: "T1 ok", evidence: ["reports/test-results/t1.md"] };
+          } else if (job.task === "TASK-002") {
+            output = { outcome: "delivered", summary: "T2 ok", evidence: ["reports/test-results/t2.md"] };
+          } else if (job.task === "TASK-003") {
+            t3Attempts++;
+            if (t3Attempts <= 2) {
+              output = { outcome: "blocked", summary: `T3 fail attempt ${t3Attempts}`, evidence: ["reports/test-results/t3.md"] };
+            } else {
+              output = { outcome: "delivered", summary: "T3 fixed by escalated arch", evidence: ["reports/test-results/t3.md"] };
+            }
+          } else if (job.task === "TASK-004") {
+            tokens = 2_600_000; // Over 2M threshold -> MUST trigger rollover on T5!
+            output = { outcome: "delivered", summary: "T4 heavy ok", evidence: ["reports/test-results/t4.md"] };
+          } else if (job.task === "TASK-005") {
+            tokens = 600_000; // Under 2M threshold -> MUST be warm-reused by T6!
+            output = { outcome: "delivered", summary: "T5 lean ok", evidence: ["reports/test-results/t5.md"] };
+          } else {
+            output = { outcome: "delivered", summary: job.task + " ok", evidence: ["reports/test-results/t6.md"] };
+          }
+        } else {
+          output = { ok: true };
+        }
+        tState.set(id, { turnId, output, usage: { totalTokens: tokens } });
+        return id;
+      },
+      async continue(_root, threadId, job) {
+        continues.push({ threadId, task: job.task, hostRole: job.hostRole, prompt: job.prompt });
+        const st = tState.get(threadId);
+        const prevTurnId = st.turnId;
+        const nextTurnId = prevTurnId + "-c";
+        st.turnId = nextTurnId;
+        st.output = { outcome: "delivered", summary: job.task + " warm-ok", evidence: ["reports/test-results/t6.md"] };
+        st.usage = { totalTokens: (st.usage?.totalTokens || 0) + 300_000 };
+        return { threadId, turnId: nextTurnId, delivery: "started", previousTurnId: prevTurnId };
+      },
+      async result(_root, id) {
+        const st = tState.get(id);
+        return {
+          threadId: id, harnessId: "codex", status: "completed",
+          turn: { turnId: st.turnId, status: "completed" },
+          result: { availability: "available", text: JSON.stringify(st.output) },
+          usage: st.usage,
+        };
+      },
+      async send() {},
+      async messages(_root, id) { return { threadId: id, totalTurns: 0, turns: [] }; },
+      async archive() {},
+    };
+
+    const h2 = new Map();
+    const stop2 = activate(
+      {
+        dataDir: s.dataDir,
+        extensionDir: base,
+        handle: (name, fn) => h2.set(name, fn),
+        readSettings: async () => ({ projectDir: s.root }),
+      },
+      async () => [],
+      host22,
+    );
+    const rpc2 = async (method, params = {}) => {
+      let res = await h2.get(method)(params);
+      while (res?.ansOperation) {
+        await new Promise((r) => setTimeout(r, 10));
+        const st = await h2.get("operationStatus")({ token: res.ansOperation, expectedRoot: params.expectedRoot });
+        if (st.state === "done") return st.value;
+        if (st.state === "error") throw Error(st.message);
+      }
+      return res;
+    };
+    try {
+      await rpc2("harnessSaveBindings", {
+        expectedRoot: s.root,
+        director: { hostRole: "v22-arch-high" },
+        roleBindings: {
+          product_agent: { hostRole: "v22-dev-low" },
+          architect_agent: { hostRole: "v22-arch-high" },
+          developer_agent: { hostRole: "v22-dev-low" },
+          test_agent: { hostRole: "v22-test-high" },
+        },
+      });
+      await rpc2("roundAction", { expectedRoot: s.root, number: 1, op: "open" });
+      await rpc2("roundAction", { expectedRoot: s.root, number: 1, op: "chat" });
+      await rpc2("roundAction", {
+        expectedRoot: s.root, number: 1, op: "teamRequest",
+        text: "实现后台对账 CLI 规则引擎", token: "v22-e2e-1",
+        dispatchMode: "manual", roles: ["product_agent"],
+      });
+      for (let i = 0; i < 15; i++) {
+        const b = await rpc2("read", { number: 1 });
+        if (b.round?.team?.phase === "choice") break;
+        await rpc2("roundTick", { expectedRoot: s.root, number: 1 });
+      }
+      const ch = await rpc2("read", { number: 1 });
+      await rpc2("roundAction", {
+        expectedRoot: s.root, number: 1, op: "teamPick",
+        option: "B", hash: ch.round.team.hash, owner: "V22Owner",
+      });
+      for (let i = 0; i < 20; i++) {
+        const b = await rpc2("read", { number: 1 });
+        if (b.round?.lanes?.[0]?.phase === "plan") break;
+        await rpc2("roundTick", { expectedRoot: s.root, number: 1 });
+      }
+      const pl = await rpc2("read", { number: 1 });
+      const lane0 = pl.round.lanes[0];
+      const goalId = lane0.goals[0];
+      await rpc2("roundAction", {
+        expectedRoot: s.root, number: 1, lane: goalId, op: "build",
+        hash: lane0.planHash, included: lane0.plan.map((t) => t.key),
+      });
+      for (let i = 0; i < 60; i++) {
+        const b = await rpc2("read", { number: 1 });
+        const ln = b.round?.lanes?.[0];
+        if (ln?.phase === "built") break;
+        const errJob = (ln?.jobs || []).find((j) => j.kind === "build" && j.active && j.status === "error");
+        if (errJob) {
+          await rpc2("roundAction", { expectedRoot: s.root, number: 1, lane: goalId, op: "retry", key: errJob.key });
+        } else {
+          await rpc2("roundTick", { expectedRoot: s.root, number: 1 });
+        }
+      }
+      const finalBoard = await rpc2("read", { number: 1 });
+      const finalLane = finalBoard.round.lanes[0];
+      assert.equal(finalLane.phase, "built", "All 6 slices reached built");
+
+      const t3Starts = starts.filter((x) => x.task === "TASK-003");
+      assert.equal(t3Starts.length, 3, "T3 ran 2 failed eco attempts + 1 escalated arch attempt");
+      assert.equal(t3Starts[0].hostRole, "v22-dev-low", "T3 attempt 1 uses eco dev");
+      assert.equal(t3Starts[1].hostRole, "v22-dev-low", "T3 attempt 2 (after 1 strike) stays on eco dev");
+      assert.equal(t3Starts[2].hostRole, "v22-arch-high", "T3 attempt 3 (after 2 strikes) auto-escalates to arch high");
+      assert.match(t3Starts[2].prompt, /\[ANS V2\.2 两败自动升档破局（2-Strike Escalation）\]/);
+
+      const t3Done = finalLane.jobs.find((j) => j.task === "TASK-003" && j.status === "done");
+      assert.equal(t3Done.routedFromRole, "architect_agent");
+      assert.equal(t3Done.routeReason, "two_strike_escalation");
+      assert.equal(t3Done.escalatedAfterStrikes, 2);
+
+      // T4 ran fresh on v22-dev-low with 2.6M tokens -> T5 MUST roll over (NOT reuse T4's heavy thread!)
+      const t4Done = finalLane.jobs.find((j) => j.task === "TASK-004" && j.status === "done");
+      const t5Done = finalLane.jobs.find((j) => j.task === "TASK-005" && j.status === "done");
+      const t6Done = finalLane.jobs.find((j) => j.task === "TASK-006" && j.status === "done");
+      assert.notEqual(t5Done.thread, t4Done.thread, "T5 must NOT reuse T4's 2.6M heavy thread");
+      assert.equal(t5Done.reusedThread, undefined);
+      assert.equal(t5Done.warmReuseSkippedReason, "prior_tokens_exceeded");
+      assert.equal(t5Done.warmReuseSkippedTokens, 2_600_000);
+      assert.match(starts.find((x) => x.task === "TASK-005").prompt, /\[ANS V2\.2 热会话阈值换新\]/);
+
+      // T5 ended lean (0.6M < 2M) -> T6 MUST reuse T5's warm thread!
+      assert.equal(t6Done.thread, t5Done.thread, "T6 must reuse T5's lean 0.6M warm thread");
+      assert.equal(t6Done.reusedThread, true);
+      assert.equal(t6Done.reusedFromTask, "TASK-005");
+      assert.equal(continues.some((x) => x.task === "TASK-006"), true);
+      assert.equal(continues.some((x) => x.task === "TASK-005"), false);
     } finally {
       stop2();
     }

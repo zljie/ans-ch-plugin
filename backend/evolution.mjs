@@ -905,6 +905,7 @@ export function computeIterationMetrics(projectDir, roundObj) {
   let retryCount = 0;
   let recalledCount = 0;
   let warmReusedJobs = 0;
+  let escalatedJobs = 0;
   const byRoleTokens = {};
   const threadMaxTokens = new Map();
   const threadRole = new Map();
@@ -919,6 +920,7 @@ export function computeIterationMetrics(projectDir, roundObj) {
       byRoleTokens[role] = (byRoleTokens[role] || 0) + tok;
     }
     if (j?.reusedThread) warmReusedJobs += 1;
+    if (j?.routeReason === "two_strike_escalation") escalatedJobs += 1;
     if (Number(j?.retryCount || 0) > 0) retryCount += Number(j.retryCount);
     if (Array.isArray(j?.recalledLessons)) recalledCount += j.recalledLessons.length;
   }
@@ -951,6 +953,7 @@ export function computeIterationMetrics(projectDir, roundObj) {
     byRoleTokens,
     jobCount: jobs.length,
     warmReusedJobs,
+    escalatedJobs,
     retryCount,
     humanQuestionsCount: questions.length,
     firstPassRegression,
